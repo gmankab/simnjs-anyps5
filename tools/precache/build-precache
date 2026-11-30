@@ -6,7 +6,7 @@ build=$(realpath "${1:-$root/build-kyty}")
 out="$build/precache-tool"
 shim="$root/core/libs/prx/libSceAgcDriver/KytyShim"
 mkdir -p "$out"
-defs=(-DANYPS5_KYTY=1 -DAPS5_ENABLE_TIMING_LOG=0 -DTRACY_DELAYED_INIT -DTRACY_ENABLE -DTRACY_MANUAL_LIFETIME -DTRACY_NO_CRASH_HANDLER -DTRACY_ON_DEMAND -DXBYAK_NO_EXCEPTION)
+defs=(-DANYPS5_KYTY=1 -DKYTY_STANDALONE_PRECACHE=1 -DAPS5_ENABLE_TIMING_LOG=0 -DTRACY_DELAYED_INIT -DTRACY_ENABLE -DTRACY_MANUAL_LIFETIME -DTRACY_NO_CRASH_HANDLER -DTRACY_ON_DEMAND -DXBYAK_NO_EXCEPTION)
 inc=("-I$root/core/libs" "-I$root/3rdparty/zstd/lib" "-I$build/core/libs/prx/libSceAgcDriver/generated" "-I$root/core/kyty" "-I$shim/include" "-I$build/core/kyty/generated")
 for dir in SPIRV-Tools/include Vulkan-Headers/include VulkanMemoryAllocator/include SPIRV-Headers/include fmt/include xxHash xbyak magic_enum/include/magic_enum tracy/public; do
     inc+=(-isystem "$root/3rdparty/$dir")

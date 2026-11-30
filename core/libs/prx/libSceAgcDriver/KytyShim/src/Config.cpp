@@ -228,7 +228,11 @@ NativeRt::DeviceSupport QueryDeviceSupport(vk::PhysicalDevice device) {
 }
 
 void ConfigureDriverShaderDiskCache() {
+#ifdef KYTY_STANDALONE_PRECACHE
+    constexpr bool persistentPipelineCache = true;
+#else
     const bool persistentPipelineCache = !KytyShim::Replay::Tracking() || std::getenv("APS5_HEADLESS_PIPELINE_CACHE") != nullptr;
+#endif
 #ifdef _WIN32
     const auto getEnv = [](const wchar_t* name) -> std::wstring {
         const DWORD len = GetEnvironmentVariableW(name, nullptr, 0);
