@@ -1898,12 +1898,17 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 							const auto& ordinary_key = ordinary->first;
 							ShaderRecompiler::IR::ResourceSnapshot snapshot;
 							ShaderRecompiler::IR::ResourceSpecialization shape;
-							if (t_execute_unlocked) UnlockPrograms();
-							const bool materialized =
-							    ShaderRecompiler::IR::MaterializeResources(exact.resource_plan, runtime, snapshot, shape);
+							const auto materialize = [&] {
+								return ShaderRecompiler::IR::MaterializeResources(exact.resource_plan, runtime, snapshot, shape);
+							};
+							bool materialized;
 							if (t_execute_unlocked) {
+								UnlockPrograms();
+								materialized = materialize();
 								LockPrograms();
 								m_lookup_key = ordinary_key;
+							} else {
+								materialized = materialize();
 							}
 							if (materialized) {
 								if (const auto* candidate = exact.CompactGraphicsModule(runtime, snapshot, shape, push_data_cursor)) {
