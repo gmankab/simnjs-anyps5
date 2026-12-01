@@ -482,6 +482,11 @@ if(NOT ANYPS5_KYTY_DLL AND (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
                 ENVIRONMENT "KYTY_GPU_PIPELINE=0;KYTY_READBACK_TRACE=1"
                 PASS_REGULAR_EXPRESSION "access=write_fault .* copy_bytes=28 .* bulk_store_bytes=8 bulk_store_copy_bytes=8"
                 FAIL_REGULAR_EXPRESSION "FAILED")
+        add_test(NAME kyty_shim_stream_label_readback
+                COMMAND kyty_shim_indirect_dispatch_dimensions_tests stream-label-readback)
+        set_tests_properties(kyty_shim_stream_label_readback PROPERTIES TIMEOUT 25 SKIP_RETURN_CODE 77
+                ENVIRONMENT "KYTY_GPU_PIPELINE=0;KYTY_STREAM_LABEL_READBACK=1"
+                PASS_REGULAR_EXPRESSION "kyty_shim_stream_label_readback: ok" FAIL_REGULAR_EXPRESSION "FAILED")
         target_sources(libSceAgcDriver PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/SubmitAhead.cpp)
         add_test_executable(kyty_shim_submit_ahead_tests ${CMAKE_CURRENT_SOURCE_DIR}/SubmitAheadMain.cpp)
         configure_host_test_executable(kyty_shim_submit_ahead_tests)

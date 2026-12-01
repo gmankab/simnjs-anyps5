@@ -163,6 +163,47 @@ void ProbeBulkClearReadback(GraphicContext& graphics) {
 	Require(sceKernelMunmap(address, Page) == 0, "could not unmap synthetic bulk-clear memory");
 }
 
+void ProbeStreamLabelReadback(GraphicContext& graphics) {
+	constexpr uint32_t Label = 0x1234abcdu;
+	constexpr uint32_t Overwrite = 0x1234cafeu;
+	void* guest = nullptr;
+	Require(sceKernelMapFlexibleMemory(&guest, Page, 0x03, 0) == 0 && guest != nullptr,
+	        "could not map synthetic stream-label memory");
+	const auto address = reinterpret_cast<uint64_t>(guest);
+	const auto neighbor = address + 64;
+	Libs::LibKernel::Memory::WriteBacking(neighbor, &Sentinel, sizeof(Sentinel));
+	{
+		RenderContext renderer(graphics);
+		renderer.InitializeGpu(nullptr);
+		CommandProcessor processor(renderer, 0);
+		processor.Reset();
+		auto& scheduler = renderer.GetCommandScheduler();
+		scheduler.Begin(processor.GetCtx(), processor.GetUcfg(), processor.GetShCtx());
+		auto& cache = renderer.GetBufferCache();
+		Require(renderer.MapMemory(address, Page), "could not register synthetic stream-label memory");
+		GpuWritesCleanup cleanup {cache, address};
+		for (const auto offset: {uint64_t {0}, TRACKER_PAGE_SIZE - sizeof(Label), uint64_t {8}}) {
+			const auto label = address + offset;
+			const bool overwritten = offset == 8;
+			const auto [buffer, buffer_offset] = cache.ObtainRange(label, sizeof(Label), true);
+			buffer->Fill(buffer_offset, sizeof(Label), Sentinel);
+			Require(cache.WriteGpuLabel(label, &Label, sizeof(Label)), "could not record the GPU stream label");
+			if (overwritten) cache.FillBuffer(label, sizeof(Label), Overwrite, false);
+			if (offset == 0) Complete(scheduler);
+			const auto before = IndirectDispatchTestAccess::ReadbackCount(cache);
+			cache.ReadMemory(neighbor, 1, true, true);
+			Require(IndirectDispatchTestAccess::ReadbackCount(cache) == before + (overwritten ? 1 : 0),
+			        "unexpected staging copy count for the stream label");
+			uint32_t actual = 0;
+			Require(Libs::LibKernel::Memory::TryReadBacking(label, &actual, sizeof(actual)) &&
+			            actual == (overwritten ? Overwrite : Label), "readback published a stale label value");
+			Require(Libs::LibKernel::Memory::TryReadBacking(neighbor, &actual, sizeof(actual)) && actual == Sentinel,
+			        "stream-label readback changed its neighbor");
+		}
+	}
+	Require(sceKernelMunmap(address, Page) == 0, "could not unmap synthetic stream-label memory");
+}
+
 void Probe(GraphicContext& graphics) {
 	void* guest = nullptr;
 	Require(sceKernelMapFlexibleMemory(&guest, 3 * Page, 0x03, 0) == 0 && guest != nullptr,
@@ -254,8 +295,9 @@ void Probe(GraphicContext& graphics) {
 
 }
 
-extern "C" int RunKytyIndirectDispatchDimensionsTest(bool bulk_clear) {
-	const char* name = bulk_clear ? "kyty_shim_bulk_clear_readback" : "kyty_shim_indirect_dispatch_dimensions";
+extern "C" int RunKytyIndirectDispatchDimensionsTest(bool bulk_clear, bool stream_label) {
+	const char* name = stream_label ? "kyty_shim_stream_label_readback"
+	                   : bulk_clear ? "kyty_shim_bulk_clear_readback" : "kyty_shim_indirect_dispatch_dimensions";
 	try {
 		Common::InitializeThreads();
 		Config::Initialize();
@@ -268,7 +310,8 @@ extern "C" int RunKytyIndirectDispatchDimensionsTest(bool bulk_clear) {
 			return required ? 1 : 77;
 		}
 		Require(gpu.graphics.CreateAllocator(), "could not create the Vulkan allocator");
-		if (bulk_clear) ProbeBulkClearReadback(gpu.graphics);
+		if (stream_label) ProbeStreamLabelReadback(gpu.graphics);
+		else if (bulk_clear) ProbeBulkClearReadback(gpu.graphics);
 		else Probe(gpu.graphics);
 		std::printf("%s: ok\n", name);
 		return 0;
