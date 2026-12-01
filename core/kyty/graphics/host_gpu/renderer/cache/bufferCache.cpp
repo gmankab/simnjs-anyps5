@@ -155,6 +155,14 @@ bool MirrorCheck() {
 	return enabled;
 }
 
+bool StreamLabelReadbackEnabled() {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_STREAM_LABEL_READBACK");
+		return value != nullptr && std::string_view(value) == "1";
+	}();
+	return enabled;
+}
+
 std::vector<vk::BufferMemoryBarrier> CopyBarriers(std::span<const vk::BufferCopy> copies, bool source,
                                                   const vk::BufferMemoryBarrier& model) {
 	constexpr size_t   MaxBarriers = 16;
@@ -935,6 +943,17 @@ void BufferCache::ReadMemoryAsyncTimed(uint64_t vaddr, uint64_t size, bool is_wr
 		if (TryGuestReadFromFeedback(vaddr, size, is_write)) {
 			if (trace) trace->path = "feedback";
 			return;
+		}
+		if (page_fault && is_write && !command_processor) {
+			const auto page = Common::AlignDown(vaddr, TRACKER_PAGE_SIZE);
+			if (ScheduleStreamLabelReadback(page, tick)) {
+				pages_begin = page;
+				pages_end = page + TRACKER_PAGE_SIZE;
+				if (trace) trace->path = "stream_label";
+				if (tick == 0) ReleaseReadback(vaddr, size, pages_begin, pages_end, 0, true);
+				else m_scheduler.Flush();
+				return;
+			}
 		}
 		read_size    = guest_fault && !command_processor ? ReadAheadSize(vaddr, size) : size;
 		pages_begin  = Common::AlignDown(vaddr, TRACKER_PAGE_SIZE);
@@ -2615,6 +2634,47 @@ void BufferCache::WriteStreamLabel(uint64_t address, const void* data, uint64_t 
 	const auto source_offset = StreamUpload(data, size, sizeof(uint32_t));
 	buffer->CopyFrom(m_scheduler.Current(), m_stream_buffer, source_offset, offset, size);
 	m_texture_cache.ApplyPartialBufferCopy(address, size, *buffer, offset);
+	if (StreamLabelReadbackEnabled() && size == sizeof(uint32_t) && (address & 3u) == 0) {
+		auto& word = m_stream_label_words[address];
+		word.tick = m_scheduler.CurrentTick();
+		std::memcpy(&word.value, data, size);
+	}
+}
+
+void BufferCache::ForgetStreamLabelWords(uint64_t vaddr, uint64_t size) {
+	if (size == 0) return;
+	m_stream_label_words.erase(m_stream_label_words.lower_bound(vaddr & ~uint64_t {3}),
+	                           m_stream_label_words.lower_bound(vaddr + size));
+}
+
+bool BufferCache::ScheduleStreamLabelReadback(uint64_t page, uint64_t& tick) {
+	if (m_stream_label_words.empty() || m_resources == nullptr || m_device_address_pending) return false;
+	const auto page_end = page + TRACKER_PAGE_SIZE;
+	const auto it = m_stream_label_words.lower_bound(page);
+	if (it == m_stream_label_words.end() || it->first >= page_end ||
+	    InFlightReadbackTick(page, page_end) != 0 || !m_memory_tracker.IsRegionGpuModified(page, TRACKER_PAGE_SIZE)) {
+		return false;
+	}
+	const auto [address, word] = *it;
+	const auto end = address + sizeof(word.value);
+	if (m_device_address_tick >= word.tick || !m_gpu_modified_ranges.Contains(address, sizeof(word.value)) ||
+	    (address != page && m_gpu_modified_ranges.Intersects(page, address - page)) ||
+	    (end != page_end && m_gpu_modified_ranges.Intersects(end, page_end - end))) {
+		return false;
+	}
+	(void)m_gpu_modified_ranges.Subtract(address, sizeof(word.value));
+	NoteGpuModifiedChange(address, sizeof(word.value), false);
+	ForgetColorMetadataChecks(page, TRACKER_PAGE_SIZE);
+	if (m_scheduler.IsFree(word.tick) && !m_scheduler.HasPendingGuestOperations(address, sizeof(word.value))) {
+		Libs::LibKernel::Memory::WriteBacking(address, &word.value, sizeof(word.value));
+	} else {
+		tick = m_scheduler.CurrentTick();
+		m_inflight_readbacks.push_back({page, page_end, tick});
+		m_scheduler.DeferPriorityOperation([resources = m_resources, address, value = word.value] {
+			(void)resources->PublishDeferredBufferReadback(address, &value, sizeof(value));
+		}, address, sizeof(word.value));
+	}
+	return true;
 }
 
 void BufferCache::InvalidateGpuOrderedLabels(uint64_t vaddr, uint64_t size) {
@@ -3425,6 +3485,7 @@ void BufferCache::NoteGpuModifiedChange(uint64_t vaddr, uint64_t size, bool dirt
 		m_trace_writers->shader.Subtract(vaddr, size);
 		m_trace_writers->immediate.Subtract(vaddr, size);
 	}
+	if (!dirty && !m_stream_label_words.empty()) ForgetStreamLabelWords(vaddr, size);
 	if (dirty) {
 		NoteGpuLines(vaddr, size);
 	}

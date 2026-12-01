@@ -387,6 +387,8 @@ private:
 	[[nodiscard]] uint64_t ReadAheadSize(uint64_t vaddr, uint64_t size) const;
 	void ReadMemoryAsync(uint64_t vaddr, uint64_t size, bool is_write, bool guest_fault);
 	void ReadMemoryAsyncTimed(uint64_t vaddr, uint64_t size, bool is_write, bool guest_fault, bool command_processor);
+	[[nodiscard]] bool ScheduleStreamLabelReadback(uint64_t page, uint64_t& tick);
+	void ForgetStreamLabelWords(uint64_t vaddr, uint64_t size);
 	[[nodiscard]] uint64_t InFlightReadbackTick(uint64_t begin, uint64_t end) const;
 	void ReleaseReadback(uint64_t vaddr, uint64_t size, uint64_t pages_begin, uint64_t pages_end,
 	                     uint64_t tick, bool is_write);
@@ -420,6 +422,7 @@ private:
 	void InvalidateGpuOrderedLabels(uint64_t vaddr, uint64_t size);
 	void NoteWrite(uint64_t vaddr, uint64_t size, HeapWriteSource writer = HeapWriteSource::Immediate) {
 		InvalidateGpuOrderedLabels(vaddr, size);
+		if (!m_stream_label_words.empty()) ForgetStreamLabelWords(vaddr, size);
 		if (!m_wait_labels.empty()) {
 			m_wait_labels.erase(m_wait_labels.lower_bound(vaddr & ~uint64_t {3}),
 			                    m_wait_labels.lower_bound(vaddr + size));
@@ -472,6 +475,11 @@ private:
 		RangeSet immediate;
 	};
 	std::unique_ptr<TraceWriters>                     m_trace_writers;
+	struct StreamLabelWord {
+		uint64_t tick;
+		uint32_t value;
+	};
+	std::map<uint64_t, StreamLabelWord> m_stream_label_words;
 	struct DirtyPageMask {
 		uint64_t                 page = UINT64_MAX;
 		std::array<uint64_t, 64> bits {};
