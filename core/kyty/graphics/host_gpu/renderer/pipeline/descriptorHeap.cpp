@@ -651,8 +651,18 @@ void DescriptorHeap::CreateDescriptorPool(std::span<const vk::DescriptorPoolSize
 	create.pPoolSizes    = sizes.data();
 	Pool pool;
 	pool.sizes.assign(sizes.begin(), sizes.end());
-	EXIT_IF(MemoryTelemetry::Create(m_graphics.device, create, pool.pool) !=
-	        vk::Result::eSuccess);
+	const auto result = MemoryTelemetry::Create(m_graphics.device, create, pool.pool);
+	if (result != vk::Result::eSuccess) {
+		std::string counts;
+		for (const auto& size: sizes) {
+			counts += " " + vk::to_string(size.type) + "=" + std::to_string(size.descriptorCount);
+		}
+		EXIT("transient descriptor pool creation failed: %s (maxSets=%u, flags=0x%x, "
+		     "retired=%zu, one-shot=%zu, table-pending=%zu, table-spare=%zu, persistent=%zu; descriptors:%s)\n",
+		     vk::to_string(result).c_str(), create.maxSets, static_cast<uint32_t>(create.flags),
+		     m_pending_pools.size(), m_one_shot_pools.size(), m_table_pending.size(), m_table_spare.size(),
+		     m_persistent_pools.size(), counts.c_str());
+	}
 	UsePool(std::move(pool));
 }
 
