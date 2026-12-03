@@ -326,7 +326,7 @@ void BufferCache::AccumulateReadbackCopies(ReadbackCopyBytes& bytes, uint64_t ad
 	const auto requested_begin = Common::AlignDown(address, TRACKER_PAGE_SIZE);
 	const auto requested_end = Common::AlignUp(address + std::max(size, decoded_load_bytes), TRACKER_PAGE_SIZE);
 	for (const auto& copy: copies) {
-		const auto guest = m_storage->GuestAddress(copy.srcOffset);
+		const auto guest = m_guest_mirror->Address(copy.srcOffset);
 		const auto copy_end = copy.size > UINT64_MAX - guest ? UINT64_MAX : guest + copy.size;
 		if (bulk_store.size != 0) {
 			const auto bulk_begin = std::max(guest, bulk_store.begin);
@@ -374,7 +374,6 @@ void BufferCache::RecordReadbackTraceState(ReadbackTrace& trace, uint64_t addres
 
 void BufferCache::CollectDownloadCopies(uint64_t vaddr, uint64_t size, std::vector<vk::BufferCopy>& copies,
                                         uint64_t& total_size, const InFlightReadback* reserve_inflight) {
-	const auto& buffer = *m_storage;
 	std::vector<std::pair<uint64_t, uint64_t>> ranges;
 	m_memory_tracker.ForEachDownloadRange<false>(
 	    vaddr, size, [&](uint64_t address, uint64_t bytes) noexcept { ranges.emplace_back(address, bytes); });
@@ -388,7 +387,7 @@ void BufferCache::CollectDownloadCopies(uint64_t vaddr, uint64_t size, std::vect
 					while (start < end) {
 						const auto chunk = m_guest_mirror->ContiguousSize(start, end - start);
 						EXIT_IF(chunk == 0);
-						copies.emplace_back(buffer.Offset(start), total_size, chunk);
+						copies.emplace_back(m_guest_mirror->Offset(start), total_size, chunk);
 						total_size += Common::AlignUp(chunk, 64);
 						start += chunk;
 					}
@@ -421,7 +420,6 @@ bool BufferCache::DownloadMemory(uint64_t vaddr, uint64_t size, ReadbackTrace* t
                                  const InFlightReadback* reserve_inflight) {
 	KYTY_FRAME_STAGE(Readback);
 	ApplyPendingReplayedWrites();
-	const auto&                 buffer = *m_storage;
 	std::vector<vk::BufferCopy> copies;
 	uint64_t                    total_size     = 0;
 	CollectDownloadCopies(vaddr, size, copies, total_size, reserve_inflight);
@@ -470,7 +468,7 @@ bool BufferCache::DownloadMemory(uint64_t vaddr, uint64_t size, ReadbackTrace* t
 	uint64_t written_begin = UINT64_MAX;
 	uint64_t written_end   = 0;
 	for (auto& copy: copies) {
-		copy.srcOffset = buffer.GuestAddress(copy.srcOffset);
+		copy.srcOffset = m_guest_mirror->Address(copy.srcOffset);
 		written_begin = std::min<uint64_t>(written_begin, copy.srcOffset);
 		written_end   = std::max<uint64_t>(written_end, copy.srcOffset + copy.size);
 	}
@@ -535,11 +533,15 @@ BufferCache::BufferCache(GraphicContext& graphics, CommandScheduler& scheduler,
 		     m_guest_mirror->Description().c_str());
 	}
 	EXIT_IF(m_guest_mirror->Base() % GuestMirror::WindowSize != 0);
-	SetVulkanObjectNameF(m_graphics.device, m_guest_mirror->Handle(), "Kyty.GuestMirror[size=0x{:x}]",
-	                     m_guest_mirror->Size());
-	m_storage = std::make_unique<Buffer>(
-	    m_graphics, m_scheduler, m_guest_mirror->Base(), m_guest_mirror->Size(),
-	    MirrorWindow {m_guest_mirror->Handle(), m_guest_mirror->DeviceAddress(), m_guest_mirror->Base(), m_guest_mirror.get()});
+	for (uint64_t logical = 0; logical < m_guest_mirror->Size();) {
+		const auto storage = m_guest_mirror->Storage(logical);
+		EXIT_IF(storage.buffer == nullptr || storage.bytes == 0);
+		SetVulkanObjectNameF(m_graphics.device, storage.buffer, "Kyty.GuestMirror[size=0x{:x}]", storage.bytes);
+		m_storage.push_back(std::make_unique<Buffer>(
+		    m_graphics, m_scheduler, m_guest_mirror->Base(), storage.bytes,
+		    MirrorWindow {storage.buffer, storage.address, m_guest_mirror->Base(), m_guest_mirror.get(), logical}));
+		logical += storage.bytes;
+	}
 	m_host_view = std::make_unique<GuestHostView>(m_graphics, m_scheduler, m_staging_buffer, m_guest_mirror->Base(),
 	                                              m_guest_mirror->GuestSpan());
 	static_assert(LOWER_ADDRESS_SIZE == (1ull << GUEST_LOWER_SIZE_BITS));
@@ -589,7 +591,7 @@ BufferCache::~BufferCache() {
 			EXIT("BufferCache: destroyed with GPU-modified memory in the mirror\n");
 		}
 	});
-	m_storage.reset();
+	m_storage.clear();
 	m_host_view.reset();
 	m_guest_mirror.reset();
 	if (m_scatter_pipeline) {
@@ -1599,7 +1601,7 @@ void BufferCache::FinishReadbackQueueRead(ReadbackQueueRead& read, ReadbackTrace
 	queue.staging->Invalidate(0, read.total_size);
 	const auto* mapped = queue.staging->Mapped().data();
 	for (const auto& copy: read.copies) {
-		const auto guest = m_storage->GuestAddress(copy.srcOffset);
+		const auto guest = m_guest_mirror->Address(copy.srcOffset);
 		const auto* data = mapped + copy.dstOffset;
 		Libs::LibKernel::Memory::WriteBacking(guest, data, copy.size);
 		if (load_size && guest <= fault && load_size <= copy.size && fault - guest <= copy.size - load_size) {
@@ -1609,7 +1611,7 @@ void BufferCache::FinishReadbackQueueRead(ReadbackQueueRead& read, ReadbackTrace
 	}
 	for (const auto& follower: read.followers) {
 		for (const auto& copy: follower.copies) {
-			Libs::LibKernel::Memory::WriteBacking(m_storage->GuestAddress(copy.srcOffset), mapped + copy.dstOffset, copy.size);
+			Libs::LibKernel::Memory::WriteBacking(m_guest_mirror->Address(copy.srcOffset), mapped + copy.dstOffset, copy.size);
 		}
 	}
 	queue.Finish(m_graphics);
@@ -1787,7 +1789,7 @@ bool BufferCache::TryReadCopyFeedback(uint64_t vaddr, uint64_t size) {
 	if (!m_copy_feedback || m_resources == nullptr) return false;
 	const auto begin = Common::AlignDown(vaddr, TRACKER_PAGE_SIZE);
 	const auto end   = Common::AlignUp(vaddr + size, TRACKER_PAGE_SIZE);
-	if (!m_storage->IsInBounds(begin, end - begin) || end - begin > CopyFeedback::SlotSize ||
+	if (m_guest_mirror->ContiguousSize(begin, end - begin) != end - begin || end - begin > CopyFeedback::SlotSize ||
 	    m_texture_cache.IsRegionRegistered(begin, end - begin)) {
 		return false;
 	}
@@ -1869,7 +1871,8 @@ bool BufferCache::TryGuestReadFromFeedback(uint64_t vaddr, uint64_t size, bool i
 		if (InFlightReadbackTick(Common::AlignDown(first, TRACKER_PAGE_SIZE), Common::AlignUp(last, TRACKER_PAGE_SIZE)) != 0)
 			return false;
 	}
-	if (last - first == size || !m_storage->IsInBounds(first, last - first) || !TryReadCopyFeedback(first, last - first)) {
+	if (last - first == size || m_guest_mirror->ContiguousSize(first, last - first) != last - first ||
+	    !TryReadCopyFeedback(first, last - first)) {
 		if (!TryReadCopyFeedback(vaddr, size)) return false;
 	}
 	if (is_write) m_memory_tracker.MarkRegionAsCpuModified(vaddr, size);
@@ -2208,7 +2211,7 @@ void BufferCache::UploadHeapTable(uint64_t vaddr, uint64_t size, const HeapTable
 	m_memory_tracker.ForEachUploadRange(
 	    vaddr, size, false,
 	    [&](uint64_t address, uint64_t bytes) noexcept {
-		    copies.emplace_back(total_size, m_storage->Offset(address), bytes);
+		    copies.emplace_back(total_size, m_guest_mirror->Offset(address), bytes);
 		    total_size += bytes;
 		    NoteUpload(address, bytes);
 	    },
@@ -2219,7 +2222,7 @@ void BufferCache::UploadHeapTable(uint64_t vaddr, uint64_t size, const HeapTable
 		    FinishHostCopies();
 		    m_heap_bytes.resize(total_size);
 		    for (const auto& copy: copies) {
-			    const auto address = m_storage->GuestAddress(copy.dstOffset);
+			    const auto address = m_guest_mirror->Address(copy.dstOffset);
 			    if (!LibKernel::Memory::CopySparseMemory(address, m_heap_bytes.data() + copy.srcOffset, copy.size)) {
 				    EXIT("BufferCache: failed to read sparse guest buffer memory\n");
 			    }
@@ -2344,17 +2347,16 @@ void BufferCache::TakeOrderedCopies(std::vector<vk::BufferCopy>& copies, uint64_
 	if (m_promoted.empty()) return;
 	std::erase_if(m_promoted, [this](const Promoted& run) { return m_scheduler.GetMasterSemaphore().IsFree(run.tick); });
 	if (m_promoted.empty()) return;
-	const auto& buffer = *m_storage;
 	m_ordered_staged.clear();
 	m_ordered_direct.clear();
 	uint64_t   staged = 0;
 	const auto stage  = [&](uint64_t address, uint64_t bytes) {
 		if (bytes == 0) return;
-		if (!m_ordered_staged.empty() && m_ordered_staged.back().dstOffset + m_ordered_staged.back().size == buffer.Offset(address) &&
-		    buffer.GuestAddress(m_ordered_staged.back().dstOffset) + m_ordered_staged.back().size == address) {
+		if (!m_ordered_staged.empty() && m_ordered_staged.back().dstOffset + m_ordered_staged.back().size == m_guest_mirror->Offset(address) &&
+		    m_guest_mirror->Address(m_ordered_staged.back().dstOffset) + m_ordered_staged.back().size == address) {
 			m_ordered_staged.back().size += bytes;
 		} else {
-			m_ordered_staged.emplace_back(staged, buffer.Offset(address), bytes);
+			m_ordered_staged.emplace_back(staged, m_guest_mirror->Offset(address), bytes);
 		}
 		staged += bytes;
 	};
@@ -2363,14 +2365,14 @@ void BufferCache::TakeOrderedCopies(std::vector<vk::BufferCopy>& copies, uint64_
 	};
 	uint64_t ordered = 0;
 	for (const auto& copy: copies) {
-		const auto end = buffer.GuestAddress(copy.dstOffset) + copy.size;
-		for (auto cursor = buffer.GuestAddress(copy.dstOffset); cursor < end;) {
+		const auto end = m_guest_mirror->Address(copy.dstOffset) + copy.size;
+		for (auto cursor = m_guest_mirror->Address(copy.dstOffset); cursor < end;) {
 			const auto stop = std::min(end, Common::AlignDown(cursor, MIRROR_BLOCK_SIZE) + MIRROR_BLOCK_SIZE);
 			auto       done = cursor;
 			if (promoted(cursor)) {
 				m_host_view->ForEachSource(cursor, stop - cursor, [&](uint64_t begin, uint64_t bytes, vk::Buffer source, uint64_t offset) {
 					stage(done, begin - done);
-					m_ordered_direct.emplace_back(source, vk::BufferCopy {offset, buffer.Offset(begin), bytes});
+					m_ordered_direct.emplace_back(source, vk::BufferCopy {offset, m_guest_mirror->Offset(begin), bytes});
 					NoteHeapTransfer(begin, bytes);
 					ordered += bytes;
 					done = begin + bytes;
@@ -2535,7 +2537,7 @@ bool BufferCache::SynchronizeRange(uint64_t vaddr, uint64_t size, bool is_writte
 	m_memory_tracker.ForEachUploadRange(
 	    vaddr, size, is_written,
 	    [&](uint64_t address, uint64_t bytes) noexcept {
-		    copies.emplace_back(total_size, m_storage->Offset(address), bytes);
+		    copies.emplace_back(total_size, m_guest_mirror->Offset(address), bytes);
 		    total_size += bytes;
 		    NoteUpload(address, bytes);
 	    },
@@ -2578,7 +2580,7 @@ void BufferCache::SynchronizeRanges(std::span<const std::pair<uint64_t, uint64_t
 	m_memory_tracker.ForEachUploadRanges(
 	    ranges,
 	    [&](size_t index, uint64_t address, uint64_t bytes) noexcept {
-		    m_span_copies[index].emplace_back(m_span_sizes[index], m_storage->Offset(address), bytes);
+		    m_span_copies[index].emplace_back(m_span_sizes[index], m_guest_mirror->Offset(address), bytes);
 		    m_span_sizes[index] += bytes;
 		    NoteUpload(address, bytes);
 	    },
@@ -2634,7 +2636,6 @@ void BufferCache::UploadAndRecordCopies(std::vector<vk::BufferCopy>& copies, uin
 
 vk::Buffer BufferCache::UploadCopies(std::vector<vk::BufferCopy>& copies, uint64_t total_size) {
 	KYTY_FRAME_STAGE(Upload);
-	const auto& buffer = *m_storage;
 	if (copies.empty()) {
 		return nullptr;
 	}
@@ -2657,7 +2658,7 @@ vk::Buffer BufferCache::UploadCopies(std::vector<vk::BufferCopy>& copies, uint64
 			MemoryTracker::CoalesceDeferredProtects();
 			bool queued = in_ring;
 			for (const auto& copy: copies) {
-				queued = queued && LibKernel::Memory::FindBackingPointer(buffer.GuestAddress(copy.dstOffset), copy.size) != nullptr;
+				queued = queued && LibKernel::Memory::FindBackingPointer(m_guest_mirror->Address(copy.dstOffset), copy.size) != nullptr;
 			}
 			for (const auto& item: deferred) {
 				if (queued) {
@@ -2674,7 +2675,7 @@ vk::Buffer BufferCache::UploadCopies(std::vector<vk::BufferCopy>& copies, uint64
 			if (queued) m_protect_jobs = host_copies->Flush();
 		}
 		for (auto& copy: copies) {
-			const auto  address = buffer.GuestAddress(copy.dstOffset);
+			const auto  address = m_guest_mirror->Address(copy.dstOffset);
 			const void* backing =
 			    in_ring || m_windows_transient_uploads ? LibKernel::Memory::FindBackingPointer(address, copy.size) : nullptr;
 			auto* const destination = mapped + copy.srcOffset;
@@ -2838,8 +2839,22 @@ void BufferCache::CheckMirrorRange(uint64_t vaddr, uint64_t size) noexcept {
 
 void BufferCache::CheckMirrorCopies(std::span<const vk::BufferCopy> copies) noexcept {
 	for (const auto& copy: copies) {
-		CheckMirrorRange(m_storage->GuestAddress(copy.srcOffset), copy.size);
+		CheckMirrorRange(m_guest_mirror->Address(copy.srcOffset), copy.size);
 	}
+}
+
+std::pair<Buffer*, uint64_t> BufferCache::FindMirrorView(uint64_t vaddr, uint64_t size) const noexcept {
+	const auto storage = m_guest_mirror->StorageForView(vaddr, size);
+	if (storage.buffer == nullptr) return {};
+	return {m_storage[storage.index].get(), storage.offset};
+}
+
+std::pair<Buffer*, uint64_t> BufferCache::RequireMirrorView(uint64_t vaddr, uint64_t size) const noexcept {
+	const auto view = FindMirrorView(vaddr, size);
+	if (view.first == nullptr) {
+		EXIT("[kyty-mirror] guest range 0x%" PRIx64 "+0x%" PRIx64 " has no contiguous buffer view\n", vaddr, size);
+	}
+	return view;
 }
 
 std::pair<Buffer*, uint64_t> BufferCache::ObtainSynchronizedRange(uint64_t vaddr, uint64_t size, bool is_written,
@@ -2873,9 +2888,10 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainSynchronizedRange(uint64_t vaddr
 		}
 	}
 	RequestRange(vaddr, size);
+	const auto view = RequireMirrorView(vaddr, size);
 	if (!is_written) {
 		(void)SynchronizeRange(vaddr, size, false, is_texel_buffer);
-		return {m_storage.get(), m_storage->Offset(vaddr)};
+		return view;
 	}
 	m_gpu_write_epochs.NoteWrite(vaddr, size);
 	const auto        pending_labels = m_pending_gpu_label_count.load(std::memory_order_acquire);
@@ -2919,7 +2935,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainSynchronizedRange(uint64_t vaddr
 	}
 	ForgetColorMetadataChecks(vaddr, size);
 	NoteWrite(vaddr, size, writer);
-	return {m_storage.get(), m_storage->Offset(vaddr)};
+	return view;
 }
 
 std::pair<Buffer*, uint64_t> BufferCache::ObtainRangeWithProvenWrites(uint64_t vaddr, uint64_t size, std::span<const GuestRange> writes) {
@@ -2929,6 +2945,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainRangeWithProvenWrites(uint64_t v
 		return ObtainRange(vaddr, size, true, false, ObtainFrom::Any, HeapWriteSource::Shader);
 	}
 	RequestRange(vaddr, size);
+	const auto view = RequireMirrorView(vaddr, size);
 	(void)SynchronizeRange(vaddr, size, false, false);
 
 	for (const auto& range: writes) {
@@ -2945,7 +2962,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainRangeWithProvenWrites(uint64_t v
 		ForgetColorMetadataChecks(range.address, range.size);
 		NoteWrite(range.address, range.size, HeapWriteSource::Shader);
 	}
-	return {m_storage.get(), m_storage->Offset(vaddr)};
+	return view;
 }
 
 std::pair<Buffer*, uint64_t> BufferCache::ObtainReach(uint64_t vaddr, uint64_t size, GuestRange reach, bool is_written,
@@ -2955,13 +2972,13 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainReach(uint64_t vaddr, uint64_t s
 	if (!m_guest_mirror->MapWindows(vaddr, size)) {
 		return ObtainRange(vaddr, size, is_written, is_texel_buffer, ObtainFrom::Any, HeapWriteSource::Shader);
 	}
+	const auto view = RequireMirrorView(vaddr, size);
 	const auto [buffer, offset] =
 	    writes.empty() ? ObtainRange(reach.address, reach.size, is_written, is_texel_buffer, ObtainFrom::Mirror,
 	                                 HeapWriteSource::Shader)
 	                   : ObtainRangeWithProvenWrites(reach.address, reach.size, writes);
-	const auto base = m_storage->Offset(vaddr);
-	EXIT_IF(buffer != m_storage.get() || offset != base + (reach.address - vaddr));
-	return {m_storage.get(), base};
+	EXIT_IF(buffer != view.first || offset != view.second + (reach.address - vaddr));
+	return view;
 }
 
 bool BufferCache::PrepareDeviceAddressRead(uint64_t vaddr, uint64_t size) {
@@ -2987,9 +3004,12 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainRangeForImage(uint64_t vaddr, ui
 		if (m_resources != nullptr && size != 0 && m_resources->HasReplayedWrites()) {
 			m_resources->ApplyReplayedWrites(vaddr, size);
 		}
-		m_guest_mirror->Use(vaddr, size);
-		(void)SynchronizeRange(vaddr, size, false, false);
-		return {m_storage.get(), m_storage->Offset(vaddr)};
+		const auto view = FindMirrorView(vaddr, size);
+		if (view.first != nullptr) {
+			m_guest_mirror->Use(vaddr, size);
+			(void)SynchronizeRange(vaddr, size, false, false);
+			return view;
+		}
 	}
 	if (IsRegionGpuModified(vaddr, size)) {
 		return ObtainRange(vaddr, size, false, false);
@@ -3254,7 +3274,7 @@ void BufferCache::InvalidatePendingGpuLabelsLocked(uint64_t vaddr, uint64_t size
 bool BufferCache::WriteGpuLabel(uint64_t address, const void* data, uint64_t size, GpuLabelToken* token) {
 	if (data == nullptr || (size != sizeof(uint32_t) && size != sizeof(uint64_t)) ||
 	    (address & 3u) != 0 || !GuestRange {address, size}.Valid() ||
-	    m_storage == nullptr || m_guest_mirror == nullptr || !Holds(address, size) ||
+	    m_guest_mirror == nullptr || !Holds(address, size) || FindMirrorView(address, size).first == nullptr ||
 	    (m_texture_cache.MayHoldImages(address, size) &&
 	     m_texture_cache.IsRegionRegistered(address, size))) {
 		return false;
@@ -3653,7 +3673,7 @@ void BufferCache::RecordMirrorCopies(CommandBuffer& command) {
 		if (it == m_mirror_lines.end() || !Holds(line, MirrorLineSize)) {
 			continue;
 		}
-		copies.push_back({m_storage->Offset(line), uint64_t {it->second.slot} * MirrorLineSize, MirrorLineSize});
+		copies.push_back({m_guest_mirror->Offset(line), uint64_t {it->second.slot} * MirrorLineSize, MirrorLineSize});
 		it->second.tick = tick;
 		if (publish) {
 			PublishAheadMirrorLine(line, it->second.slot, tick);
@@ -3911,12 +3931,11 @@ bool BufferCache::DownloadOnReadbackQueue(std::span<const vk::BufferCopy> copies
 		return false;
 	}
 	m_readback_count++;
-	const auto& buffer         = *m_storage;
 	uint64_t needed = m_device_address_tick;
-	const auto readback_begin = buffer.GuestAddress(copies.front().srcOffset);
-	const auto readback_end   = buffer.GuestAddress(copies.back().srcOffset) + copies.back().size;
+	const auto readback_begin = m_guest_mirror->Address(copies.front().srcOffset);
+	const auto readback_end   = m_guest_mirror->Address(copies.back().srcOffset) + copies.back().size;
 	for (const auto& copy: copies) {
-		const auto begin = buffer.GuestAddress(copy.srcOffset);
+		const auto begin = m_guest_mirror->Address(copy.srcOffset);
 		const auto end   = begin + copy.size;
 		for (const auto& [vaddr, size]: m_pending_writes) {
 			if (vaddr < end && begin < vaddr + size) {
@@ -4069,7 +4088,7 @@ bool BufferCache::DownloadOnReadbackQueue(std::span<const vk::BufferCopy> copies
 	staging.Invalidate(0, total_size);
 	const auto* mapped = staging.Mapped().data();
 	for (const auto& copy: copies) {
-		Libs::LibKernel::Memory::WriteBacking(buffer.GuestAddress(copy.srcOffset),
+		Libs::LibKernel::Memory::WriteBacking(m_guest_mirror->Address(copy.srcOffset),
 		                                      mapped + copy.dstOffset, copy.size);
 	}
 	m_readback.Finish(m_graphics);

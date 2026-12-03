@@ -5271,7 +5271,6 @@ bool BufferCache::SynchronizeRangeFromImage(uint64_t vaddr, uint64_t size) {
 	if (!image.SafeToDownload()) {
 		return false;
 	}
-	auto&      buffer  = *m_storage;
 	const auto address = image.info.data.address;
 	uint64_t   available = 0;
 	m_guest_mirror->ForEachOwned(address, image.info.data.size, [&](uint64_t begin, uint64_t end) {
@@ -5281,7 +5280,6 @@ bool BufferCache::SynchronizeRangeFromImage(uint64_t vaddr, uint64_t size) {
 	if (available == 0) {
 		return false;
 	}
-	const auto buf_offset = buffer.Offset(address);
 	uint32_t   levels     = 0;
 	uint64_t   copy_size  = 0;
 	if (available >= image.info.data.size) {
@@ -5301,6 +5299,10 @@ bool BufferCache::SynchronizeRangeFromImage(uint64_t vaddr, uint64_t size) {
 	if (copy_size == 0) {
 		return false;
 	}
+	const auto [buffer, buf_offset] = FindMirrorView(address, copy_size);
+	if (buffer == nullptr) {
+		return false;
+	}
 	if (!m_texture_cache.CanDownload(image) ||
 	    (TextureCache::UploadBinding(image) == TextureCache::BindingType::DepthTarget &&
 	     copy_size != image.info.data.size)) {
@@ -5309,7 +5311,7 @@ bool BufferCache::SynchronizeRangeFromImage(uint64_t vaddr, uint64_t size) {
 	ForgetColorMetadataChecks(image.info.data.address, copy_size);
 	InvalidateCopyFeedback(image.info.data.address, copy_size);
 	m_texture_cache.MaterializeHtileClear(selected);
-	m_texture_cache.DownloadImage(image, buffer, buf_offset, copy_size, levels);
+	m_texture_cache.DownloadImage(image, *buffer, buf_offset, copy_size, levels);
 	m_gpu_write_epochs.NoteWrite(address, copy_size);
 	NoteHeapTransfer(address, copy_size);
 	return true;
