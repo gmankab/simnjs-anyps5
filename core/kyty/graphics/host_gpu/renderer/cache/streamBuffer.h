@@ -46,6 +46,7 @@ struct MirrorWindow {
 	vk::DeviceAddress address = 0;
 	uint64_t          base    = 0;
 	const GuestMirror* mirror = nullptr;
+	uint64_t          logical_base = 0;
 };
 
 class Buffer {
@@ -67,9 +68,9 @@ public:
 #endif
 	[[nodiscard]] MemoryUsage        Usage() const noexcept { return m_usage; }
 	[[nodiscard]] bool               IsWindow() const noexcept { return m_window; }
+	[[nodiscard]] bool               IsMirror(const GuestMirror* mirror) const noexcept { return mirror != nullptr && m_mirror == mirror; }
 	[[nodiscard]] uint64_t           CpuAddress() const noexcept { return m_cpu_address; }
 	[[nodiscard]] uint64_t           HandleOffset() const noexcept { return m_handle_offset; }
-	[[nodiscard]] uint64_t           GuestAddress(uint64_t offset) const noexcept;
 	[[nodiscard]] vk::DeviceAddress  BufferDeviceAddress() const noexcept {
 		EXIT_IF(m_device_address == 0);
 		return m_device_address;
@@ -110,6 +111,7 @@ private:
 	uint64_t                      m_size;
 	bool                          m_coherent = false;
 	const GuestMirror*            m_mirror = nullptr;
+	uint64_t                      m_mirror_logical_base = 0;
 	bool                          m_window   = false;
 #if defined(ANYPS5_KYTY)
 	bool                          m_device_local = false;
