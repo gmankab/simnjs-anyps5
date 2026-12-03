@@ -1838,7 +1838,9 @@ void ImageHeap::UpdateProbes(Memory& memory) {
 void ImageHeap::AppendJobs(View& view) {
 	const auto& memory = view.memory;
 	const auto* mirror = m_context.GetBufferCache().GetGuestMirror();
-	Slots::Job job {.table       = mirror->DeviceAddress() + mirror->Offset(memory.base),
+	const auto storage = mirror->StorageForView(memory.base, memory.size);
+	if (storage.buffer == nullptr) EXIT("Image heap table has no contiguous mirror storage");
+	Slots::Job job {.table       = storage.address,
 	                .slots       = view.buffer->BufferDeviceAddress(),
 	                .guest       = memory.base,
 	                .table_words = static_cast<uint32_t>(memory.size / 4u),
