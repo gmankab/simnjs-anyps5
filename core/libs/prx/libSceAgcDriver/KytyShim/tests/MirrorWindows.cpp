@@ -209,7 +209,7 @@ struct MirrorAddressProbe {
 
 constexpr uint32_t AddressProbeResultOffset = 128;
 
-std::vector<uint32_t> BuildMirrorAddressProbe(std::span<const MirrorAddressProbe> probes,
+std::vector<uint32_t> BuildMirrorAddressProbe(std::span<const MirrorAddressProbe> probes, uint64_t split_object,
                                               const ShaderRecompiler::Spirv::Profile& profile) {
 	namespace Emit = ShaderRecompiler::Spirv::Emitter;
 	ShaderRecompiler::IR::Program program;
@@ -251,17 +251,23 @@ std::vector<uint32_t> BuildMirrorAddressProbe(std::span<const MirrorAddressProbe
 		const auto pointer = builder.AllocateId();
 		builder.AddFunction(spv::OpAccessChain, Emit::TypeStorageBufferElementPointer(state), pointer,
 		                    state.fault_buffer_variable, Emit::ConstantU32(state, 0), Emit::ConstantU32(state, index));
-		builder.AddFunction(spv::OpStore, pointer, Emit::Unary(state, spv::OpUConvert, u32, value));
+		builder.AddFunction(spv::OpStore, pointer, value);
 	};
 	uint32_t result = AddressProbeResultOffset / sizeof(uint32_t);
 	for (const auto& probe: probes) {
 		const auto address = Emit::EmitMirrorDeviceAddress(state, Emit::ConstantU64(state, probe.address),
 		    Emit::ConstantBool(state, probe.active), Emit::ConstantU32(state, probe.extent), probe.in_page);
-		store(result++, address);
-		store(result++, Emit::Binary(state, spv::OpShiftRightLogical, u64, address, Emit::ConstantU32(state, 32)));
+		store(result++, Emit::Unary(state, spv::OpUConvert, u32, address));
+		const auto high = Emit::Binary(state, spv::OpShiftRightLogical, u64, address, Emit::ConstantU32(state, 32));
+		store(result++, Emit::Unary(state, spv::OpUConvert, u32, high));
 	}
+	Emit::ValueEmitContext context(state);
+	const auto object = Emit::EmitGuestObject(context, Emit::ConstantU64(state, split_object), 2 * sizeof(uint32_t));
+	store(result++, Emit::EmitGuestObjectDword(context, object, 0));
+	store(result, Emit::EmitGuestObjectDword(context, object, sizeof(uint32_t)));
 	builder.AddFunction(spv::OpReturn);
 	builder.AddFunction(spv::OpFunctionEnd);
+	Emit::DefineBdaLoads(state);
 	return builder.Build();
 }
 
@@ -300,15 +306,16 @@ const char* CheckSplitMirrorShaderAddress(GraphicContext& graphics, uint64_t add
 		                         MirrorAddressProbe {split_edge, 4, true, false}};
 		const std::array expected {storage(first_edge - 4).address, storage(split_edge - 4).address,
 		                           storage(split_edge).address, uint64_t {0}, uint64_t {0}};
-		static_assert(AddressProbeResultOffset + sizeof(expected) <= BufferCache::RESIDENCY_OFFSET);
-		const auto shader = BuildMirrorAddressProbe(probes, SpirvProfile(graphics));
+		constexpr auto result_bytes = sizeof(expected) + sizeof(split_words);
+		static_assert(AddressProbeResultOffset + result_bytes <= BufferCache::RESIDENCY_OFFSET);
+		const auto shader = BuildMirrorAddressProbe(probes, split_edge - sizeof(uint32_t), SpirvProfile(graphics));
 		spvtools::SpirvTools validator(SPV_ENV_VULKAN_1_3);
 		validator.SetMessageConsumer([](spv_message_level_t, const char*, const spv_position_t& position, const char* text) {
 			std::fprintf(stderr, "%s: shader validation at %zu: %s\n", Name, position.index, text);
 		});
 		if (!validator.Validate(shader)) return "the address probe did not produce valid SPIR-V";
 		Buffer download(graphics, scheduler, MemoryUsage::Download, 0, vk::BufferUsageFlagBits::eTransferDst,
-		                sizeof(expected));
+		                result_bytes);
 		const auto device = graphics.device;
 		const vk::DescriptorSetLayoutBinding binding {0, vk::DescriptorType::eStorageBuffer, 1, vk::ShaderStageFlagBits::eCompute};
 		const vk::DescriptorSetLayoutCreateInfo set_info {.bindingCount = 1, .pBindings = &binding};
@@ -341,16 +348,19 @@ const char* CheckSplitMirrorShaderAddress(GraphicContext& graphics, uint64_t add
 		command.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline);
 		command.bindDescriptorSets(vk::PipelineBindPoint::eCompute, layout, 0, 1, &set, 0, nullptr);
 		command.dispatch(1, 1, 1);
-		download.CopyFrom(current, fault, AddressProbeResultOffset, 0, sizeof(expected));
+		download.CopyFrom(current, fault, AddressProbeResultOffset, 0, result_bytes);
 		Finish(scheduler);
-		download.Invalidate(0, sizeof(expected));
+		download.Invalidate(0, result_bytes);
 		std::array<uint64_t, expected.size()> resolved {};
+		std::array<uint32_t, split_words.size()> object_words {};
 		std::memcpy(resolved.data(), download.Mapped().data(), sizeof(resolved));
+		std::memcpy(object_words.data(), download.Mapped().data() + sizeof(resolved), sizeof(object_words));
 		device.destroyPipeline(pipeline);
 		device.destroyPipelineLayout(layout);
 		device.destroyDescriptorPool(pool);
 		device.destroyDescriptorSetLayout(set_layout);
 		if (resolved != expected) return "shader lookup returned an incorrect address or allowed a cross-buffer pointer";
+		if (object_words != split_words) return "the object read did not fetch both dwords across split backing";
 		AddressReader reader(graphics, scheduler, sizeof(inside_words));
 		reader.Record(scheduler, resolved[0], sizeof(inside_words));
 		Finish(scheduler);
