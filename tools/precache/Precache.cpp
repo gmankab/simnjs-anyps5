@@ -696,6 +696,9 @@ static int PrecacheMain(int argc, char** argv) {
 		std::fprintf(stderr, "kyty_precache: %s\n", error.c_str());
 		return 3;
 	}
+	if (const char* split = std::getenv("KYTY_LOCAL_SPLIT_MIRROR"); split != nullptr && std::string_view(split) == "1") {
+		graphics.mirror_storage_limit = UINT64_MAX;
+	}
 	const char* rebuild_vulkan = std::getenv("KYTY_PRECACHE_REBUILD_VULKAN");
 	graphics.precache_rebuild_vulkan = rebuild_vulkan != nullptr && std::string_view(rebuild_vulkan) == "1";
 	if (graphics.precache_rebuild_vulkan) {
