@@ -534,11 +534,15 @@ void OcclusionQueries::WriteForReaders() {
 	if (wait_tick != 0) {
 		WaitAndPublish(wait_tick);
 	}
+	auto& cache = m_context.GetBufferCache();
+	const auto* mirror = cache.GetGuestMirror();
 	for (const auto& target: m_read_targets) {
 		if (target.device_address == 0) {
 			continue;
 		}
 		const auto target_end = target.address + target.size;
+		const bool mirrored = mirror &&
+		                      mirror->StorageForView(target.address, target.size).address == target.device_address;
 		for (size_t i = target.first_dump; i < target.end_dump; i++) {
 			const auto& read = m_read_dumps[i];
 			const uint64_t db_first =
@@ -573,10 +577,7 @@ void OcclusionQueries::WriteForReaders() {
 				write.known = value & OcclusionCounters::ValueMask;
 				write.dump  = UINT32_MAX;
 			}
-			auto& cache = m_context.GetBufferCache();
-			const auto* mirror = cache.GetGuestMirror();
-			if (mirror && mirror->Holds(target.address, target.size) &&
-			    target.device_address == mirror->DeviceAddress() + mirror->Offset(target.address)) {
+			if (mirrored) {
 				for (auto db = db_first; db < db_end; ++db) {
 					cache.NoteHeapTransfer(read.address + db * OcclusionCounters::DbStride, sizeof(uint64_t));
 				}
@@ -615,7 +616,6 @@ void OcclusionQueries::WriteForReaders() {
 			                            sizeof(uint64_t), flags);
 		}
 	}
-	auto&      cache  = m_context.GetBufferCache();
 	auto&      stream = cache.GetUtilityBuffer(MemoryUsage::Stream);
 	const auto dumps_offset =
 	    dumps.empty() ? 0 : cache.StreamUpload(dumps.data(), dumps.size() * sizeof(CounterDump), 16);
