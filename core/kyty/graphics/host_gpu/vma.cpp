@@ -243,6 +243,9 @@ static std::array<VkDeviceSize, VK_MAX_MEMORY_HEAPS> HeapSizeLimits(const Graphi
 
 bool GraphicContext::CreateAllocator() {
 	KYTY_PROFILER_FUNCTION();
+	if (const char* split = std::getenv("KYTY_LOCAL_SPLIT_MIRROR"); split != nullptr && std::string_view(split) == "1") {
+		mirror_storage_limit = UINT64_MAX;
+	}
 	EXIT_IF(instance == nullptr || physical_device == nullptr || device == nullptr ||
 	        allocator != nullptr);
 
