@@ -126,42 +126,61 @@ static void fill_imported_pattern(uint32_t *words, size_t count, uint32_t seed, 
 }
 
 static void run_reuse_benchmark(VkDevice device, VkQueue queue, VkFence fence, VkCommandPool pool,
-                                VkCommandBuffer command, VkBuffer input, OwnedBuffer readback,
-                                uint32_t *mapped, int dma_sync) {
+                                const VkCommandBuffer commands[2], VkBuffer input,
+                                OwnedBuffer readback, uint32_t *mapped, int dma_sync) {
+    enum { WaitThenRewrite, RewriteBeforeSubmit, RewriteOtherRange, ReuseModes };
+    const char *const names[] = {"wait", "rewrite_before_submit", "disjoint_range"};
     const VkCommandBufferBeginInfo begin = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     const unsigned sizes[] = {65536, 8 * MiB};
-    puts("round,bytes,mode,sample,prior_read_wait_ns,rewrite_ns,old_words,new_words,total_words");
+    puts("round,bytes,mode,sample,prior_read_wait_ns,rewrite_ns,sync_start_ns,stores_ns,sync_end_ns,"
+         "old_words,new_words,total_words,pending_before,pending_after");
     for (size_t size_index = 0; size_index < sizeof(sizes) / sizeof(*sizes); ++size_index) {
         const unsigned bytes = sizes[size_index];
         const size_t count = bytes / sizeof(*mapped);
-        const VkBufferCopy copy = {.size = bytes};
         check(vkResetCommandPool(device, pool, 0), "reset reuse command buffer");
-        check(vkBeginCommandBuffer(command, &begin), "begin reuse command buffer");
-        vkCmdCopyBuffer(command, input, readback.buffer, 1, &copy);
-        transfer_barrier(command, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
-        check(vkEndCommandBuffer(command), "end reuse command buffer");
+        for (unsigned slot = 0; slot < 2; ++slot) {
+            const VkBufferCopy copy = {.srcOffset = slot * bytes, .size = bytes};
+            check(vkBeginCommandBuffer(commands[slot], &begin), "begin reuse command buffer");
+            vkCmdCopyBuffer(commands[slot], input, readback.buffer, 1, &copy);
+            transfer_barrier(commands[slot], VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
+            check(vkEndCommandBuffer(commands[slot]), "end reuse command buffer");
+        }
+        const VkSubmitInfo submit = {
+            .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+            .commandBufferCount = 1, .pCommandBuffers = &commands[0],
+        };
         for (unsigned round = 0; round < Rounds; ++round) {
-            for (unsigned arm = 0; arm < 2; ++arm) {
-                const bool wait_for_old_read = (arm + round) % 2 == 0;
+            for (unsigned arm = 0; arm < ReuseModes; ++arm) {
+                const unsigned mode = (arm + round) % ReuseModes;
+                const bool disjoint = mode == RewriteOtherRange;
                 for (unsigned sample = 0; sample < 8; ++sample) {
                     const uint32_t original = UINT32_C(0x19e315) + round * 8 + sample;
                     const uint32_t replacement = original ^ UINT32_C(0xbf2f5);
                     fill_imported_pattern(mapped, count, original, dma_sync);
-                    const VkSubmitInfo submit = {
-                        .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
-                        .commandBufferCount = 1, .pCommandBuffers = &command,
-                    };
                     uint64_t prior_wait = 0;
-                    if (wait_for_old_read) {
+                    if (mode != RewriteBeforeSubmit) {
                         check(vkQueueSubmit(queue, 1, &submit, fence), "queue read of the original buffer");
+                    }
+                    if (mode == WaitThenRewrite) {
                         const uint64_t wait_start = time_ns();
                         prior_wait = wait_and_reset(device, fence) - wait_start;
                     }
+                    const VkResult before = disjoint ? vkGetFenceStatus(device, fence) : VK_SUCCESS;
+                    require(before == VK_SUCCESS || before == VK_NOT_READY, "could not check the first read");
                     const uint64_t rewrite_start = time_ns();
-                    fill_imported_pattern(mapped, count, replacement, dma_sync);
-                    const uint64_t rewrite_ns = time_ns() - rewrite_start;
-                    if (!wait_for_old_read) {
-                        submit_and_wait(device, queue, fence, command);
+                    sync_dma_buf(dma_sync, DMA_BUF_SYNC_START);
+                    const uint64_t stores_start = time_ns();
+                    fill_pattern(mapped + (disjoint ? count : 0), count, replacement);
+                    const uint64_t stores_end = time_ns();
+                    sync_dma_buf(dma_sync, DMA_BUF_SYNC_END);
+                    const uint64_t rewrite_end = time_ns();
+                    const VkResult after = disjoint ? vkGetFenceStatus(device, fence) : VK_SUCCESS;
+                    require(after == VK_SUCCESS || after == VK_NOT_READY, "could not check the first read after rewriting");
+                    if (mode == RewriteBeforeSubmit) {
+                        submit_and_wait(device, queue, fence, commands[0]);
+                    } else if (disjoint) {
+                        const uint64_t wait_start = time_ns();
+                        prior_wait = wait_and_reset(device, fence) - wait_start;
                     }
                     size_t old_words = 0;
                     size_t new_words = 0;
@@ -170,11 +189,19 @@ static void run_reuse_benchmark(VkDevice device, VkQueue queue, VkFence fence, V
                         new_words += readback.mapped[i] == pattern(replacement, i);
                     }
                     require(old_words + new_words == count, "read contains data from neither writer");
-                    require(wait_for_old_read ? old_words == count : new_words == count,
+                    require(mode == RewriteBeforeSubmit ? new_words == count : old_words == count,
                             "readback does not match submission order");
-                    printf("%u,%u,%s,%u,%" PRIu64 ",%" PRIu64 ",%zu,%zu,%zu\n",
-                           round + 1, bytes, wait_for_old_read ? "wait" : "rewrite_before_submit",
-                           sample + 1, prior_wait, rewrite_ns, old_words, new_words, count);
+                    if (disjoint) {
+                        submit_and_wait(device, queue, fence, commands[1]);
+                        for (size_t i = 0; i < count; ++i) {
+                            require(readback.mapped[i] == pattern(replacement, i), "replacement range differs from CPU input");
+                        }
+                    }
+                    printf("%u,%u,%s,%u,%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64
+                           ",%zu,%zu,%zu,%d,%d\n",
+                           round + 1, bytes, names[mode], sample + 1, prior_wait, rewrite_end - rewrite_start,
+                           stores_start - rewrite_start, stores_end - stores_start, rewrite_end - stores_end,
+                           old_words, new_words, count, before == VK_NOT_READY, after == VK_NOT_READY);
                 }
             }
         }
@@ -279,6 +306,8 @@ int main(int argc, char **argv) {
         .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .pNext = &flags,
         .allocationSize = needs.size, .memoryTypeIndex = (uint32_t)__builtin_ctz(bits),
     };
+    fprintf(stderr, "import_handle=DMA_BUF_EXT memory_type=%u memory_flags=0x%x\n",
+            allocate.memoryTypeIndex, properties.memoryTypes[allocate.memoryTypeIndex].propertyFlags);
     VkDeviceMemory memory;
     check(vkAllocateMemory(device, &allocate, NULL, &memory), "import DMA-BUF");
     check(vkBindBufferMemory(device, buffer, memory, 0), "bind DMA-BUF");
@@ -318,7 +347,7 @@ int main(int argc, char **argv) {
     vkGetDeviceQueue(device, family, 0, &queue);
 
     if (reuse) {
-        run_reuse_benchmark(device, queue, fence, pool, work, buffer, readback, imported_cpu, dma_sync);
+        run_reuse_benchmark(device, queue, fence, pool, commands, buffer, readback, imported_cpu, dma_sync);
     } else {
         const unsigned sizes[] = {65536, 8 * MiB, 64 * MiB, 256 * MiB, Bytes};
         puts("round,bytes,mode,sample,phase,cpu_prepare_ns,submit_to_fence_ns");
