@@ -7,6 +7,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <time.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
@@ -95,22 +96,94 @@ static uint64_t time_ns(void) {
     return (uint64_t)ts.tv_sec * UINT64_C(1000000000) + (uint64_t)ts.tv_nsec;
 }
 
-static uint64_t submit_and_wait(VkDevice device, VkQueue queue, VkFence fence, VkCommandBuffer command) {
-    const VkSubmitInfo submit = {
-        .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &command,
-    };
-    check(vkQueueSubmit(queue, 1, &submit, fence), "submit benchmark commands");
+static uint64_t wait_and_reset(VkDevice device, VkFence fence) {
     check(vkWaitForFences(device, 1, &fence, VK_TRUE, UINT64_C(2000000000)), "wait for benchmark commands");
     const uint64_t complete = time_ns();
     check(vkResetFences(device, 1, &fence), "reset benchmark fence");
     return complete;
 }
 
+static uint64_t submit_and_wait(VkDevice device, VkQueue queue, VkFence fence, VkCommandBuffer command) {
+    const VkSubmitInfo submit = {
+        .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &command,
+    };
+    check(vkQueueSubmit(queue, 1, &submit, fence), "submit benchmark commands");
+    return wait_and_reset(device, fence);
+}
+
 static uint32_t pattern(uint32_t seed, size_t index) {
     return (seed + (uint32_t)index) * UINT32_C(0x9e3779b9);
 }
 
-int main(void) {
+static void fill_pattern(uint32_t *words, size_t count, uint32_t seed) {
+    for (size_t i = 0; i < count; ++i) words[i] = pattern(seed, i);
+}
+
+static void fill_imported_pattern(uint32_t *words, size_t count, uint32_t seed, int dma_sync) {
+    sync_dma_buf(dma_sync, DMA_BUF_SYNC_START);
+    fill_pattern(words, count, seed);
+    sync_dma_buf(dma_sync, DMA_BUF_SYNC_END);
+}
+
+static void run_reuse_benchmark(VkDevice device, VkQueue queue, VkFence fence, VkCommandPool pool,
+                                VkCommandBuffer command, VkBuffer input, OwnedBuffer readback,
+                                uint32_t *mapped, int dma_sync) {
+    const VkCommandBufferBeginInfo begin = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    const unsigned sizes[] = {65536, 8 * MiB};
+    puts("round,bytes,mode,sample,prior_read_wait_ns,rewrite_ns,old_words,new_words,total_words");
+    for (size_t size_index = 0; size_index < sizeof(sizes) / sizeof(*sizes); ++size_index) {
+        const unsigned bytes = sizes[size_index];
+        const size_t count = bytes / sizeof(*mapped);
+        const VkBufferCopy copy = {.size = bytes};
+        check(vkResetCommandPool(device, pool, 0), "reset reuse command buffer");
+        check(vkBeginCommandBuffer(command, &begin), "begin reuse command buffer");
+        vkCmdCopyBuffer(command, input, readback.buffer, 1, &copy);
+        transfer_barrier(command, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
+        check(vkEndCommandBuffer(command), "end reuse command buffer");
+        for (unsigned round = 0; round < Rounds; ++round) {
+            for (unsigned arm = 0; arm < 2; ++arm) {
+                const bool wait_for_old_read = (arm + round) % 2 == 0;
+                for (unsigned sample = 0; sample < 8; ++sample) {
+                    const uint32_t original = UINT32_C(0x19e315) + round * 8 + sample;
+                    const uint32_t replacement = original ^ UINT32_C(0xbf2f5);
+                    fill_imported_pattern(mapped, count, original, dma_sync);
+                    const VkSubmitInfo submit = {
+                        .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+                        .commandBufferCount = 1, .pCommandBuffers = &command,
+                    };
+                    uint64_t prior_wait = 0;
+                    if (wait_for_old_read) {
+                        check(vkQueueSubmit(queue, 1, &submit, fence), "queue read of the original buffer");
+                        const uint64_t wait_start = time_ns();
+                        prior_wait = wait_and_reset(device, fence) - wait_start;
+                    }
+                    const uint64_t rewrite_start = time_ns();
+                    fill_imported_pattern(mapped, count, replacement, dma_sync);
+                    const uint64_t rewrite_ns = time_ns() - rewrite_start;
+                    if (!wait_for_old_read) {
+                        submit_and_wait(device, queue, fence, command);
+                    }
+                    size_t old_words = 0;
+                    size_t new_words = 0;
+                    for (size_t i = 0; i < count; ++i) {
+                        old_words += readback.mapped[i] == pattern(original, i);
+                        new_words += readback.mapped[i] == pattern(replacement, i);
+                    }
+                    require(old_words + new_words == count, "read contains data from neither writer");
+                    require(wait_for_old_read ? old_words == count : new_words == count,
+                            "readback does not match submission order");
+                    printf("%u,%u,%s,%u,%" PRIu64 ",%" PRIu64 ",%zu,%zu,%zu\n",
+                           round + 1, bytes, wait_for_old_read ? "wait" : "rewrite_before_submit",
+                           sample + 1, prior_wait, rewrite_ns, old_words, new_words, count);
+                }
+            }
+        }
+    }
+}
+
+int main(int argc, char **argv) {
+    const bool reuse = argc == 2 && strcmp(argv[1], "--reuse") == 0;
+    require(argc == 1 || reuse, "usage: dmabuf-copy-benchmark [--reuse]");
     const uint64_t memfd_start = time_ns();
     int file = memfd_create("host-import-copy-latency", MFD_ALLOW_SEALING | MFD_CLOEXEC);
     if (file < 0 || ftruncate(file, FileBytes) ||
@@ -192,6 +265,9 @@ int main(void) {
     VkMemoryFdPropertiesKHR fd_info = { .sType = VK_STRUCTURE_TYPE_MEMORY_FD_PROPERTIES_KHR };
     check(fd_properties(device, external_info.handleType, dma, &fd_info), "query DMA-BUF memory type");
     uint32_t bits = fd_info.memoryTypeBits & needs.memoryTypeBits;
+    VkPhysicalDeviceMemoryProperties properties;
+    vkGetPhysicalDeviceMemoryProperties(physical, &properties);
+    const VkMemoryPropertyFlags host = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
     require(bits && needs.size == Bytes, "no suitable memory type or incompatible size");
     VkImportMemoryFdInfoKHR import_info = {
         .sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR, .handleType = external_info.handleType, .fd = dma,
@@ -211,9 +287,6 @@ int main(void) {
     require(vkGetBufferDeviceAddress(device, &address_info) != 0, "buffer device address is zero");
     const uint64_t vulkan_import_ns = time_ns() - vulkan_import_start;
 
-    VkPhysicalDeviceMemoryProperties properties;
-    vkGetPhysicalDeviceMemoryProperties(physical, &properties);
-    const VkMemoryPropertyFlags host = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
     const VkMemoryPropertyFlags vram = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
     const VkBufferUsageFlags transfer = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
     const uint64_t staging_start = time_ns();
@@ -244,48 +317,52 @@ int main(void) {
     VkQueue queue;
     vkGetDeviceQueue(device, family, 0, &queue);
 
-    const unsigned sizes[] = {65536, 8 * MiB, 64 * MiB, 256 * MiB, Bytes};
-    puts("round,bytes,mode,sample,phase,cpu_prepare_ns,submit_to_fence_ns");
-    for (unsigned round = 0; round < Rounds; ++round) {
-        for (size_t size_id = 0; size_id < sizeof(sizes) / sizeof(*sizes); ++size_id) {
-            const unsigned bytes = sizes[size_id];
-            const unsigned samples = bytes <= 8 * MiB ? 4 : 1;
-            for (unsigned arm = 0; arm < 2; ++arm) {
-                const bool imported = (arm + round) % 2 == 0;
-                const VkBuffer input = imported ? buffer : local.buffer;
-                uint32_t *const words = imported ? imported_cpu : staging.mapped;
-                const VkBufferCopy copy = {.size = bytes};
-                check(vkResetCommandPool(device, pool, 0), "reset benchmark command buffers");
-                check(vkBeginCommandBuffer(work, &begin), "begin benchmark commands");
-                if (!imported) {
-                    vkCmdCopyBuffer(work, staging.buffer, local.buffer, 1, &copy);
-                    transfer_barrier(work, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT);
-                }
-                vkCmdCopyBuffer(work, input, sink.buffer, 1, &copy);
-                check(vkEndCommandBuffer(work), "end benchmark commands");
-
-                check(vkBeginCommandBuffer(verify, &begin), "begin verification commands");
-                transfer_barrier(verify, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT);
-                vkCmdCopyBuffer(verify, sink.buffer, readback.buffer, 1, &copy);
-                transfer_barrier(verify, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
-                check(vkEndCommandBuffer(verify), "end verification commands");
-
-                for (unsigned sample = 0; sample <= samples; ++sample) {
-                    const uint32_t seed = UINT32_C(0x19e315) + sample + round * 5;
-                    const size_t count = bytes / sizeof(*words);
-                    const uint64_t prepare_start = time_ns();
-                    if (imported) sync_dma_buf(dma_sync, DMA_BUF_SYNC_START);
-                    for (size_t i = 0; i < count; ++i) words[i] = pattern(seed, i);
-                    if (imported) sync_dma_buf(dma_sync, DMA_BUF_SYNC_END);
-                    const uint64_t submit_start = time_ns();
-                    const uint64_t complete = submit_and_wait(device, queue, fence, work);
-                    submit_and_wait(device, queue, fence, verify);
-                    for (size_t i = 0; i < count; ++i) {
-                        require(readback.mapped[i] == pattern(seed, i), "copied range differs from CPU input");
+    if (reuse) {
+        run_reuse_benchmark(device, queue, fence, pool, work, buffer, readback, imported_cpu, dma_sync);
+    } else {
+        const unsigned sizes[] = {65536, 8 * MiB, 64 * MiB, 256 * MiB, Bytes};
+        puts("round,bytes,mode,sample,phase,cpu_prepare_ns,submit_to_fence_ns");
+        for (unsigned round = 0; round < Rounds; ++round) {
+            for (size_t size_id = 0; size_id < sizeof(sizes) / sizeof(*sizes); ++size_id) {
+                const unsigned bytes = sizes[size_id];
+                const unsigned samples = bytes <= 8 * MiB ? 4 : 1;
+                for (unsigned arm = 0; arm < 2; ++arm) {
+                    const bool imported = (arm + round) % 2 == 0;
+                    const VkBuffer input = imported ? buffer : local.buffer;
+                    uint32_t *const words = imported ? imported_cpu : staging.mapped;
+                    const VkBufferCopy copy = {.size = bytes};
+                    check(vkResetCommandPool(device, pool, 0), "reset benchmark command buffers");
+                    check(vkBeginCommandBuffer(work, &begin), "begin benchmark commands");
+                    if (!imported) {
+                        vkCmdCopyBuffer(work, staging.buffer, local.buffer, 1, &copy);
+                        transfer_barrier(work, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT);
                     }
-                    printf("%u,%u,%s,%u,%s,%" PRIu64 ",%" PRIu64 "\n", round + 1, bytes,
-                           imported ? "imported" : "staged", sample, sample == 0 ? "warmup" : "timed",
-                           submit_start - prepare_start, complete - submit_start);
+                    vkCmdCopyBuffer(work, input, sink.buffer, 1, &copy);
+                    check(vkEndCommandBuffer(work), "end benchmark commands");
+
+                    check(vkBeginCommandBuffer(verify, &begin), "begin verification commands");
+                    transfer_barrier(verify, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+                    vkCmdCopyBuffer(verify, sink.buffer, readback.buffer, 1, &copy);
+                    transfer_barrier(verify, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
+                    check(vkEndCommandBuffer(verify), "end verification commands");
+
+                    for (unsigned sample = 0; sample <= samples; ++sample) {
+                        const uint32_t seed = UINT32_C(0x19e315) + sample + round * 5;
+                        const size_t count = bytes / sizeof(*words);
+                        const uint64_t prepare_start = time_ns();
+                        if (imported) sync_dma_buf(dma_sync, DMA_BUF_SYNC_START);
+                        fill_pattern(words, count, seed);
+                        if (imported) sync_dma_buf(dma_sync, DMA_BUF_SYNC_END);
+                        const uint64_t submit_start = time_ns();
+                        const uint64_t complete = submit_and_wait(device, queue, fence, work);
+                        submit_and_wait(device, queue, fence, verify);
+                        for (size_t i = 0; i < count; ++i) {
+                            require(readback.mapped[i] == pattern(seed, i), "copied range differs from CPU input");
+                        }
+                        printf("%u,%u,%s,%u,%s,%" PRIu64 ",%" PRIu64 "\n", round + 1, bytes,
+                               imported ? "imported" : "staged", sample, sample == 0 ? "warmup" : "timed",
+                               submit_start - prepare_start, complete - submit_start);
+                    }
                 }
             }
         }
