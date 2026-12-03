@@ -523,9 +523,11 @@ BufferCache::BufferCache(GraphicContext& graphics, CommandScheduler& scheduler,
 		     refusal.c_str());
 	}
 	const std::array<uint64_t, 1> chosen {m_graphics.mirror_size};
-	m_guest_mirror = m_graphics.mirror_size != 0
-	                     ? std::make_unique<GuestMirror>(m_graphics, chosen, m_graphics.mirror_base, GUEST_END - m_graphics.mirror_base)
-	                     : std::make_unique<GuestMirror>(m_graphics, GuestMirror::DefaultSizes, m_graphics.mirror_base, GUEST_END - m_graphics.mirror_base);
+	const std::span<const uint64_t> sizes = m_graphics.mirror_size != 0
+	                                          ? std::span<const uint64_t>(chosen)
+	                                          : std::span<const uint64_t>(GuestMirror::DefaultSizes);
+	m_guest_mirror = std::make_unique<GuestMirror>(m_graphics, sizes, m_graphics.mirror_base,
+	                                                GUEST_END - m_graphics.mirror_base, m_graphics.mirror_storage_limit);
 	::Log::WriteToConsoleAndLog(fmt::format("[kyty-mirror] {}\n", m_guest_mirror->Description()));
 	if (!m_guest_mirror->Available()) {
 		EXIT("[kyty-mirror] %s; AnyKyty keeps the guest memory the GPU reads in a sparse buffer of 64 GiB or more and "
@@ -542,17 +544,35 @@ BufferCache::BufferCache(GraphicContext& graphics, CommandScheduler& scheduler,
 		    MirrorWindow {storage.buffer, storage.address, m_guest_mirror->Base(), m_guest_mirror.get(), logical}));
 		logical += storage.bytes;
 	}
+	if (m_graphics.mirror_storage_limit != 0) {
+		static_assert(sizeof(std::array<uint64_t, 2>) == STORAGE_SLOT_BYTES);
+		std::vector<std::array<uint64_t, 2>> entries;
+		entries.reserve(m_guest_mirror->Size() / GuestMirror::WindowSize);
+		for (uint64_t logical = 0; logical < m_guest_mirror->Size(); logical += GuestMirror::WindowSize) {
+			const auto storage = m_guest_mirror->Storage(logical);
+			const auto last = (logical + storage.bytes - 1) >> GuestMirror::WindowBits;
+			entries.push_back({storage.address, last});
+		}
+		const auto bytes = std::as_bytes(std::span(entries));
+		m_storage_table = std::make_unique<Buffer>(
+		    m_graphics, m_scheduler, MemoryUsage::DeviceLocal, 0,
+		    vk::BufferUsageFlagBits::eTransferDst | vk::BufferUsageFlagBits::eStorageBuffer |
+		        vk::BufferUsageFlagBits::eShaderDeviceAddress, bytes.size());
+		const auto source = m_staging_buffer.Copy(bytes.data(), bytes.size(), alignof(uint64_t));
+		m_storage_table->CopyFrom(m_scheduler.Current(), m_staging_buffer, source, 0, bytes.size());
+	}
 	m_host_view = std::make_unique<GuestHostView>(m_graphics, m_scheduler, m_staging_buffer, m_guest_mirror->Base(),
 	                                              m_guest_mirror->GuestSpan());
 	static_assert(LOWER_ADDRESS_SIZE == (1ull << GUEST_LOWER_SIZE_BITS));
 	static_assert(LibKernel::Memory::kExtendedMemoryBase == (1ull << GUEST_EXTENDED_BASE_BITS));
 	static_assert(LibKernel::Memory::kExtendedMemorySize == (1ull << GUEST_EXTENDED_SIZE_BITS));
-	const uint64_t metadata[] {m_guest_mirror->DeviceAddress(), m_guest_mirror->Base(),
+	const auto storage_table = m_storage_table != nullptr ? m_storage_table->BufferDeviceAddress() : 0;
+	const uint64_t metadata[] {storage_table == 0 ? m_guest_mirror->DeviceAddress() : 0, m_guest_mirror->Base(),
 	                           m_guest_mirror->GuestSpan(), 0,
 	                           FAULT_BITMAP_OFFSET / sizeof(uint32_t) | (USE_BITMAP_OFFSET / sizeof(uint32_t)) << 32u,
 	                           WRITE_BITMAP_OFFSET / sizeof(uint32_t), LibKernel::Memory::kExtendedMemoryBase,
-	                           LOWER_ADDRESS_SIZE, m_host_view->TableAddress()};
-	static_assert(sizeof(metadata) == HOST_TABLE_OFFSET + sizeof(uint64_t) && sizeof(metadata) <= RESIDENCY_OFFSET);
+	                           LOWER_ADDRESS_SIZE, m_host_view->TableAddress(), 0, storage_table};
+	static_assert(sizeof(metadata) == STORAGE_TABLE_OFFSET + sizeof(uint64_t) && sizeof(metadata) <= RESIDENCY_OFFSET);
 	EXIT_IF(m_host_view->TableAddress() == 0);
 	const auto source = m_staging_buffer.Copy(metadata, sizeof(metadata), alignof(uint64_t));
 	GetFaultBuffer()->CopyFrom(m_scheduler.Current(), m_staging_buffer, source, 0, sizeof(metadata));

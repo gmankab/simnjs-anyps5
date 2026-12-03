@@ -239,6 +239,7 @@ bool FormatStoreHeaderDiff(std::span<const uint8_t> stored_header, std::span<con
 	check("maintenance8", stored_profile.maintenance8, expected_profile.maintenance8);
 	check("maximal_reconvergence", stored_profile.maximal_reconvergence, expected_profile.maximal_reconvergence);
 	check("subgroup_extended_types", stored_profile.subgroup_extended_types, expected_profile.subgroup_extended_types);
+	check("split_sparse_mirror", stored_profile.split_sparse_mirror, expected_profile.split_sparse_mirror);
 	check("float_min_max", static_cast<uint32_t>(stored_profile.float_min_max),
 	      static_cast<uint32_t>(expected_profile.float_min_max));
 	check("native_float16", stored_profile.native_float16, expected_profile.native_float16);
