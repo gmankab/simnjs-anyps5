@@ -21,7 +21,7 @@ namespace Libs::Graphics {
 
 struct BufferCacheTestAccess {
 	static vk::BufferCopy Copy(BufferCache& cache, uint64_t address, uint64_t size, uint64_t staging_offset = 0) {
-		return {cache.m_storage->Offset(address), staging_offset, size};
+		return {cache.m_guest_mirror->Offset(address), staging_offset, size};
 	}
 
 	static std::array<uint64_t, 3> Count(BufferCache& cache, uint64_t address, uint64_t size,
