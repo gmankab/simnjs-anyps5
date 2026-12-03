@@ -3857,7 +3857,8 @@ void EmitRayMarkCount(EmitterState& state, uint32_t counter, uint32_t count) {
 
 namespace {
 
-constexpr std::array<uint32_t, 4> MirrorMetadataOffsets {0, 8, 16, static_cast<uint32_t>(BufferCache::HOST_TABLE_OFFSET)};
+constexpr std::array<uint32_t, 5> MirrorMetadataOffsets {
+    0, 8, 16, BufferCache::HOST_TABLE_OFFSET, BufferCache::STORAGE_TABLE_OFFSET};
 
 uint32_t LoadFaultMetadata64(EmitterState& state, uint32_t offset) {
 	const auto load = [&](uint32_t index) {
@@ -3879,6 +3880,30 @@ uint32_t LoadPhysicalU64(EmitterState& state, uint32_t address) {
 	return value;
 }
 
+uint32_t MirrorStorageSlot(EmitterState& state, uint32_t logical) {
+	return Binary(state, spv::OpShiftRightLogical, TypeU64(state), logical, ConstantU32(state, GuestMirror::WindowBits));
+}
+
+uint32_t MirrorStorageRecord(EmitterState& state, uint32_t logical) {
+	const auto u64 = TypeU64(state);
+	const auto offset = Binary(state, spv::OpIMul, u64, MirrorStorageSlot(state, logical),
+	                           ConstantU64(state, BufferCache::STORAGE_SLOT_BYTES));
+	return Binary(state, spv::OpIAdd, u64, LoadMirrorMetadata64(state, BufferCache::STORAGE_TABLE_OFFSET), offset);
+}
+
+uint32_t SelectMirrorAddress(EmitterState& state, uint32_t logical, uint32_t ready, uint32_t fallback) {
+	const auto u64 = TypeU64(state);
+	if (!state.profile.split_sparse_mirror) {
+		return Select(state, u64, ready,
+		              Binary(state, spv::OpIAdd, u64, LoadMirrorMetadata64(state, 0), logical), fallback);
+	}
+	return EmitValueOrDefaultIfCondition(state, ready, u64, fallback, [&] {
+		const auto base = LoadPhysicalU64(state, MirrorStorageRecord(state, logical));
+		const auto offset = Binary(state, spv::OpBitwiseAnd, u64, logical, ConstantU64(state, GuestMirror::WindowSize - 1));
+		return Binary(state, spv::OpIAdd, u64, base, offset);
+	});
+}
+
 }
 
 void DeclareMirrorMetadata(EmitterState& state) {
@@ -3894,6 +3919,7 @@ void DeclareMirrorMetadata(EmitterState& state) {
 	}
 	if (!state.program.info.uses_dma) return;
 	for (size_t i = 0; i < MirrorMetadataOffsets.size(); i++) {
+		if (MirrorMetadataOffsets[i] == BufferCache::STORAGE_TABLE_OFFSET && !state.profile.split_sparse_mirror) continue;
 		state.mirror_metadata[i] = state.builder.DefineGlobalVariable(
 		    TypePointer(state, spv::StorageClassPrivate, TypeU64(state)), spv::StorageClassPrivate);
 	}
@@ -4072,13 +4098,12 @@ uint32_t EmitMirrorDwordAddress(EmitterState& state, uint32_t address, uint32_t 
 	           Unary(state, spv::OpUConvert, u64, Binary(state, spv::OpShiftRightLogical, u32, entry, ConstantU32(state, BufferCache::RESIDENCY_BLOCKS))),
 	           ConstantU32(state, GuestMirror::WindowBits)),
 	    Binary(state, spv::OpBitwiseAnd, u64, address, ConstantU64(state, GuestMirror::WindowSize - 1)));
-	return Select(state, u64, ready, Binary(state, spv::OpIAdd, u64, LoadMirrorMetadata64(state, 0), translated), guest_page);
+	return SelectMirrorAddress(state, translated, ready, guest_page);
 }
 
 uint32_t EmitMirrorDeviceAddress(EmitterState& state, uint32_t address, uint32_t active, uint32_t extent, bool in_page) {
 	if (in_page && extent == ConstantU32(state, sizeof(uint32_t))) return EmitMirrorDwordAddress(state, address, active);
 	const auto u32 = TypeU32(state), u64 = TypeU64(state), boolean = TypeBool(state);
-	const auto mirror_base = LoadMirrorMetadata64(state, 0);
 	const auto guest_base = LoadMirrorMetadata64(state, 8);
 	const auto size = LoadMirrorMetadata64(state, 16);
 	const auto offset = Binary(state, spv::OpISub, u64, address, guest_base);
@@ -4135,9 +4160,18 @@ uint32_t EmitMirrorDeviceAddress(EmitterState& state, uint32_t address, uint32_t
 			const auto last_block = BdaPageIndex(state, last_address, BufferCache::MIRROR_BLOCK_BITS);
 			const auto last_entry = record(last_block);
 			const auto last_translated = translate(last_entry, last_byte);
-			const auto contiguous = Binary(state, spv::OpIEqual, boolean, Binary(state, spv::OpISub, u64, last_translated, translated),
+			auto contiguous = Binary(state, spv::OpIEqual, boolean, Binary(state, spv::OpISub, u64, last_translated, translated),
 			                               Binary(state, spv::OpISub, u64, last_byte, offset));
 			const auto last_ready = resident(last_entry, last_block);
+			if (state.profile.split_sparse_mirror) {
+				const auto endpoints = AndCondition(state, contiguous, AndCondition(state, first_ready, last_ready));
+				contiguous = EmitValueOrDefaultIfCondition(state, endpoints, boolean, ConstantBool(state, false), [&] {
+					const auto field = Binary(state, spv::OpIAdd, u64, MirrorStorageRecord(state, translated),
+					                          ConstantU64(state, sizeof(uint64_t)));
+					return Binary(state, spv::OpULessThanEqual, boolean, MirrorStorageSlot(state, last_translated),
+					              LoadPhysicalU64(state, field));
+				});
+			}
 			EmitIfCondition(state, AndCondition(state, last_ready, Unary(state, spv::OpLogicalNot, boolean, first_ready)),
 			                [&] { mark(word(BufferCache::FAULT_BITMAP_OFFSET)); });
 			EmitIfCondition(state, Unary(state, spv::OpLogicalNot, boolean, last_ready),
@@ -4169,7 +4203,7 @@ uint32_t EmitMirrorDeviceAddress(EmitterState& state, uint32_t address, uint32_t
 		}
 		return guest;
 	});
-	return Select(state, u64, ready, Binary(state, spv::OpIAdd, u64, mirror_base, translated), guest_page);
+	return SelectMirrorAddress(state, translated, ready, guest_page);
 }
 
 void DefineGetBdaPointerMasked(EmitterState& state) {

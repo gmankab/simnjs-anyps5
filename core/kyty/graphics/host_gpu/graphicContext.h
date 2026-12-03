@@ -136,6 +136,7 @@ struct GraphicContext {
 	uint32_t                           sparse_queue_index     = 0;
 	uint64_t                           mirror_base            = 0;
 	uint64_t                           mirror_size            = 0;
+	uint64_t                           mirror_storage_limit   = 0;
 
 	[[nodiscard]] bool IsLocalMemoryType(uint32_t type) const {
 		const auto& memory = physical_device_memory_properties;
