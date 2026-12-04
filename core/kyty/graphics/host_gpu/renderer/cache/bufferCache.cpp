@@ -3588,7 +3588,13 @@ void BufferCache::ApplyReplayedWritesBatch(std::span<const std::pair<uint64_t, u
 		copies.clear();
 		copies.reserve(pending.size());
 		for (const auto& entry: pending) {
-			copies.push_back({base_offset + entry.payload_offset, m_storage->Offset(entry.begin), entry.size});
+			for (uint64_t done = 0; done < entry.size;) {
+				const auto address = entry.begin + done;
+				const auto bytes = m_guest_mirror->ContiguousSize(address, entry.size - done);
+				if (bytes == 0) EXIT("BufferCache: invalid mirror write range\n");
+				copies.emplace_back(base_offset + entry.payload_offset + done, m_guest_mirror->Offset(address), bytes);
+				done += bytes;
+			}
 		}
 		auto& command = m_scheduler.Current();
 		command.EndRendering();
@@ -3645,14 +3651,14 @@ void BufferCache::ApplyReplayedWritesBatch(std::span<const std::pair<uint64_t, u
 			stats.replayed_marked.fetch_add(1, std::memory_order_relaxed);
 			continue;
 		}
-		Buffer* buffer = Holds(begin, size) ? m_storage.get() : nullptr;
-		if (buffer == nullptr && (IsRegionRegistered(begin, size) || HasGpuDirtyBytes(begin, size))) {
+		const bool held = Holds(begin, size);
+		if (!held && (IsRegionRegistered(begin, size) || HasGpuDirtyBytes(begin, size))) {
 			flush_chunk();
 			stats.replayed_read_back.fetch_add(1, std::memory_order_relaxed);
 			InvalidateMemory(begin, size, true);
 			continue;
 		}
-		if (buffer == nullptr) {
+		if (!held) {
 			stats.replayed_copied.fetch_add(1, std::memory_order_relaxed);
 			continue;
 		}
