@@ -185,7 +185,10 @@ const char* CheckFill(GraphicContext& graphics, uint64_t address) {
 		}
 		std::memcpy(guest + table.offset / 4u, table.words.data(), table.words.size() * sizeof(uint32_t));
 	}
-	for (const auto& table: tables) cache.EnsureRangeContents(address + table.offset, table.bytes);
+	for (const auto& table: tables) {
+		cache.EnsureRangeContents(address + table.offset, table.bytes);
+		if (mirror->ContiguousSize(address + table.offset, table.bytes) != table.bytes) return "an image table spans mirror buffers";
+	}
 
 	std::vector<Slots::Job> jobs;
 	std::vector<uint32_t>   groups;
@@ -193,7 +196,7 @@ const char* CheckFill(GraphicContext& graphics, uint64_t address) {
 	const auto              base_job = [&](uint32_t view, uint32_t first, uint32_t step, uint32_t count, uint32_t key_words,
 	                          uint32_t profile) {
 		const auto& table = tables[view];
-		Slots::Job  job {.table       = mirror->DeviceAddress() + mirror->Offset(address + table.offset),
+		Slots::Job  job {.table       = mirror->Storage(mirror->Offset(address + table.offset)).address,
 		                 .slots       = 0,
 		                 .guest       = address + table.offset,
 		                 .table_words = static_cast<uint32_t>(table.bytes / 4u),
