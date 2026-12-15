@@ -62,6 +62,8 @@ public:
 	static constexpr uint64_t RT_CONTEXT_OFFSET = 3 * sizeof(uint64_t);
 	static constexpr uint64_t HOST_TABLE_OFFSET = 8 * sizeof(uint64_t);
 	static constexpr uint64_t HOST_ACCESS_OFFSET = HOST_TABLE_OFFSET + sizeof(uint64_t);
+	static constexpr uint64_t STORAGE_TABLE_OFFSET = HOST_ACCESS_OFFSET + sizeof(uint64_t);
+	static constexpr uint64_t STORAGE_SLOT_BYTES = 2 * sizeof(uint64_t);
 	static constexpr uint64_t RESIDENCY_OFFSET = 256;
 	static constexpr uint32_t RESIDENCY_BLOCKS = 16;
 	static constexpr uint64_t RESIDENCY_SIZE = MIRROR_BITMAP_SIZE * 8 / RESIDENCY_BLOCKS * sizeof(uint32_t);
@@ -719,6 +721,7 @@ private:
 	std::unique_ptr<GuestMirror> m_guest_mirror;
 	std::unique_ptr<GuestHostView> m_host_view;
 	std::vector<std::unique_ptr<Buffer>> m_storage;
+	std::unique_ptr<Buffer>             m_storage_table;
 	struct Promoted {
 		uint64_t begin = 0;
 		uint64_t end   = 0;

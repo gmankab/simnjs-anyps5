@@ -315,7 +315,7 @@ struct EmitterState {
 	};
 	std::vector<LiveFormat>                         live_formats;
 	uint32_t                                         fault_buffer_variable   = 0;
-	std::array<uint32_t, 4>                          mirror_metadata {};
+	std::array<uint32_t, 5>                          mirror_metadata {};
 	uint32_t                                         deferred_host_accesses = 0;
 	uint32_t                                         deferred_loop_guards   = 0;
 	uint32_t                                         bda_pointer_function    = 0;
