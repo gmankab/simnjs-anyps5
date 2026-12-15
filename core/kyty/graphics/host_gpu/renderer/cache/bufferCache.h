@@ -155,7 +155,9 @@ public:
 	[[nodiscard]] bool SettleInFlightReadbacks(uint64_t vaddr, uint64_t size);
 	void ForgetGuestMemory(uint64_t vaddr, uint64_t size);
 	void EnsureRangeContents(uint64_t vaddr, uint64_t size);
-	[[nodiscard]] bool InMirror(const Buffer* buffer) const noexcept { return buffer != nullptr && buffer == m_storage.get(); }
+	[[nodiscard]] bool InMirror(const Buffer* buffer) const noexcept {
+		return buffer != nullptr && buffer->IsMirror(m_guest_mirror.get());
+	}
 	[[nodiscard]] std::pair<uint64_t, uint64_t> OwnedRun(uint64_t vaddr, uint64_t size, uint64_t low, uint64_t high) const;
 	[[nodiscard]] std::pair<Buffer*, uint64_t> ObtainRange(uint64_t vaddr, uint64_t size, bool is_written,
 	                                                       bool       is_texel_buffer = false,
@@ -412,6 +414,8 @@ private:
 	void                   AdmitMirrorGrowth(uint64_t vaddr, uint64_t size);
 	void                   CheckMirrorRange(uint64_t vaddr, uint64_t size) noexcept;
 	void                   CheckMirrorCopies(std::span<const vk::BufferCopy> copies) noexcept;
+	[[nodiscard]] std::pair<Buffer*, uint64_t> FindMirrorView(uint64_t vaddr, uint64_t size) const noexcept;
+	[[nodiscard]] std::pair<Buffer*, uint64_t> RequireMirrorView(uint64_t vaddr, uint64_t size) const noexcept;
 	WriteFaultOwner InvalidateGuestWriteFault(uint64_t vaddr);
 	[[nodiscard]] bool MayMarkAhead() const noexcept;
 
@@ -714,7 +718,7 @@ private:
 	void                      TickGuestMirror();
 	std::unique_ptr<GuestMirror> m_guest_mirror;
 	std::unique_ptr<GuestHostView> m_host_view;
-	std::unique_ptr<Buffer>      m_storage;
+	std::vector<std::unique_ptr<Buffer>> m_storage;
 	struct Promoted {
 		uint64_t begin = 0;
 		uint64_t end   = 0;

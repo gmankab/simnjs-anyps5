@@ -565,7 +565,7 @@ GuestMirror::StorageSpan GuestMirror::Storage(uint64_t logical_offset) const noe
 	const auto offset = logical_offset - bank * m_storage_size;
 	const auto& storage = m_storage[bank];
 	return {storage.buffer, storage.address + offset, offset,
-	        std::min(m_storage_size - offset, m_size - logical_offset)};
+	        std::min(m_storage_size - offset, m_size - logical_offset), static_cast<size_t>(bank)};
 }
 
 uint64_t GuestMirror::StorageBase(vk::Buffer buffer) const noexcept {

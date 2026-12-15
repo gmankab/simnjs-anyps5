@@ -1842,7 +1842,8 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 			auto [begin, end] = buffer_cache.OwnedRun(address, size, region, region + TRACKER_REGION_SIZE);
 			if (address + size <= end) {
 				const auto epoch = buffer_cache.CpuModificationEpoch(begin, end - begin);
-				if (buffer_cache.IsRegionCpuModified(begin, end - begin)) {
+				if (!result.first->IsInBounds(begin, end - begin) ||
+				    buffer_cache.IsRegionCpuModified(begin, end - begin)) {
 					begin = address;
 					end   = address + size;
 				}

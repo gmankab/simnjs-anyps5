@@ -67,6 +67,7 @@ public:
 #endif
 	[[nodiscard]] MemoryUsage        Usage() const noexcept { return m_usage; }
 	[[nodiscard]] bool               IsWindow() const noexcept { return m_window; }
+	[[nodiscard]] bool               IsMirror(const GuestMirror* mirror) const noexcept { return mirror != nullptr && m_mirror == mirror; }
 	[[nodiscard]] uint64_t           CpuAddress() const noexcept { return m_cpu_address; }
 	[[nodiscard]] uint64_t           HandleOffset() const noexcept { return m_handle_offset; }
 	[[nodiscard]] uint64_t           GuestAddress(uint64_t offset) const noexcept;

@@ -115,6 +115,7 @@ public:
 		vk::DeviceAddress address = 0;
 		uint64_t          offset = 0;
 		uint64_t          bytes = 0;
+		size_t            index = 0;
 	};
 	enum class CopyDirection : uint8_t { Upload, Download };
 
