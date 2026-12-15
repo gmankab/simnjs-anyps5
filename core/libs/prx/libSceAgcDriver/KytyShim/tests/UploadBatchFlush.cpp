@@ -22,7 +22,13 @@
 namespace Libs::Graphics {
 
 struct UploadBatchFlushTestAccess {
-	static Buffer& Storage(BufferCache& cache) { return *cache.m_storage.front(); }
+	static std::pair<Buffer*, uint64_t> StorageView(BufferCache& cache, uint64_t address, uint64_t size) {
+		return cache.FindMirrorView(address, size);
+	}
+
+	static uint64_t MirrorOffset(const BufferCache& cache, uint64_t address) {
+		return cache.m_guest_mirror->Offset(address);
+	}
 	static uint64_t StagingSize(const BufferCache& cache) { return cache.m_staging_buffer.Size(); }
 
 	static uint64_t StagingLap(const BufferCache& cache) { return cache.m_staging_buffer.Lap(); }
@@ -87,8 +93,11 @@ void FillRegion(uint64_t address, uint32_t round, size_t region_index) {
 const char* VerifyBuffers(CommandScheduler& scheduler, BufferCache& buffers, Buffer& download,
                           uint64_t base, uint32_t round, size_t count) {
 	for (size_t r = 0; r < count; ++r) {
-		auto& target = Access::Storage(buffers);
-		download.CopyFrom(scheduler.Current(), target, target.Offset(base + r * Region), 0, Region);
+		const auto [target, offset] = Access::StorageView(buffers, base + r * Region, Region);
+		if (target == nullptr) {
+			return "test region has no contiguous mirror view";
+		}
+		download.CopyFrom(scheduler.Current(), *target, offset, 0, Region);
 		scheduler.Finish();
 		download.Invalidate(0, Region);
 		const auto* words = reinterpret_cast<const uint32_t*>(download.Mapped().data());
@@ -212,15 +221,14 @@ const char* CheckUploadBatchFlush(GraphicContext& graphics, uint64_t base) {
 		const uint32_t round = batched ? 5u : 4u;
 		FillRegion(base, round, 0);
 		buffers.InvalidateMemory(base, Region);
-		auto& target = Access::Storage(buffers);
 		constexpr uint64_t c0 = 1536ull * 1024;
 		constexpr uint64_t c1 = 2048ull * 1024;
 		static_assert(Region > c0 + c1);
 		const uint64_t c2 = Region - c0 - c1;
 		std::vector<vk::BufferCopy> copies {
-		    vk::BufferCopy {0, target.Offset(base), c0},
-		    vk::BufferCopy {c0, target.Offset(base + c0), c1},
-		    vk::BufferCopy {c0 + c1, target.Offset(base + c0 + c1), c2},
+		    vk::BufferCopy {0, Access::MirrorOffset(buffers, base), c0},
+		    vk::BufferCopy {c0, Access::MirrorOffset(buffers, base + c0), c1},
+		    vk::BufferCopy {c0 + c1, Access::MirrorOffset(buffers, base + c0 + c1), c2},
 		};
 		const uint64_t chunk_allocs_before = TemporaryUploads();
 		Access::UploadChunked(buffers, copies, Region, 1 * MiB, batched);
