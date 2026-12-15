@@ -3350,6 +3350,9 @@ extern "C" int RunKytyMirrorWindowsTest(int mode) {
 		std::printf("%s: sparse import ok\n", Name);
 		return 0;
 	}
+	if (mode == 0 && graphics.mirror_storage_limit != 0) {
+		graphics.mirror_size = 8 * GuestMirror::GiB;
+	}
 	if (heap_limit_only) {
 		if (const auto* failure = CheckHeapLimit(graphics)) {
 			std::fprintf(stderr, "%s: FAILED: %s\n", Name, failure);
