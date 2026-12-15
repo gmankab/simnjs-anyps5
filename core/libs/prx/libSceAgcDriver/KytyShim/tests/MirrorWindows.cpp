@@ -10,16 +10,20 @@
 #include "graphics/host_gpu/renderer/cache/guestHostView.h"
 #include "graphics/host_gpu/renderer/cache/guestMirror.h"
 #include "graphics/host_gpu/renderer/hostCopyQueue.h"
+#include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
 #include "graphics/host_gpu/renderer/rayTracing.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 #include <vk_mem_alloc.h>
 #include "graphics/shader/recompiler/ShaderRecompiler.h"
+#include "graphics/shader/recompiler/backend/spirv/spirvEmitterInternal.h"
 #include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
 #include "graphics/shader/recompiler/frontend/decode/RecordReach.h"
 #include "kernel/memory.h"
 #include "prx/libkernel/DirectMemory/DirectMemory.hpp"
 #include "prx/libkernel/include/Api.hpp"
 #include "prx/libkernel/KernelErrors.hpp"
+
+#include <spirv-tools/libspirv.hpp>
 
 #include <algorithm>
 #include <array>
@@ -197,6 +201,177 @@ void Finish(CommandScheduler& scheduler) {
 	const auto tick = scheduler.CurrentTick();
 	scheduler.Wait(tick);
 	scheduler.WaitPriorityOperations(tick);
+}
+
+struct MirrorAddressProbe {
+	uint64_t address;
+	uint32_t extent;
+	bool     in_page;
+	bool     active = true;
+};
+
+constexpr uint32_t AddressProbeResultOffset = 128;
+
+std::vector<uint32_t> BuildMirrorAddressProbe(std::span<const MirrorAddressProbe> probes,
+                                              const ShaderRecompiler::Spirv::Profile& profile) {
+	namespace Emit = ShaderRecompiler::Spirv::Emitter;
+	ShaderRecompiler::IR::Program program;
+	program.stage = ShaderType::Compute;
+	program.info.uses_dma = true;
+	const ShaderComputeInputInfo compute {};
+	Emit::EmitterState state(program, {.compute = &compute}, profile);
+	auto& builder = state.builder;
+	builder.RequireVersion(0x00010600u);
+	builder.RequireCapability(spv::CapabilityShader);
+	builder.RequireCapability(spv::CapabilityInt64);
+	builder.RequireCapability(spv::CapabilityPhysicalStorageBufferAddresses);
+	builder.AddMemoryModel(spv::AddressingModelPhysicalStorageBuffer64, spv::MemoryModelGLSL450);
+	const auto u32 = Emit::TypeU32(state);
+	const auto u64 = Emit::TypeU64(state);
+	const auto array = builder.Type(spv::OpTypeRuntimeArray, u32);
+	builder.AddAnnotation(spv::OpDecorate, array, spv::DecorationArrayStride, static_cast<uint32_t>(sizeof(uint32_t)));
+	const auto block = builder.Type(spv::OpTypeStruct, array);
+	builder.AddAnnotation(spv::OpDecorate, block, spv::DecorationBlock);
+	builder.AddAnnotation(spv::OpMemberDecorate, block, 0u, spv::DecorationOffset, 0u);
+	state.storage_buffers[2].element_type = u32;
+	state.storage_buffers[2].type = block;
+	state.fault_buffer_variable = builder.DefineGlobalVariable(
+	    builder.Type(spv::OpTypePointer, spv::StorageClassStorageBuffer, block), spv::StorageClassStorageBuffer);
+	builder.AddAnnotation(spv::OpDecorate, state.fault_buffer_variable, spv::DecorationDescriptorSet, 0u);
+	builder.AddAnnotation(spv::OpDecorate, state.fault_buffer_variable, spv::DecorationBinding, 0u);
+	Emit::DeclareMirrorMetadata(state);
+	std::vector<uint32_t> interface {state.fault_buffer_variable, state.deferred_host_accesses};
+	for (const auto variable: state.mirror_metadata) {
+		if (variable != 0) interface.push_back(variable);
+	}
+	const auto main = builder.AllocateId();
+	builder.AddEntryPoint(spv::ExecutionModelGLCompute, main, "main", interface);
+	builder.AddExecutionMode(main, spv::ExecutionModeLocalSize, 1u, 1u, 1u);
+	builder.AddFunction(spv::OpFunction, Emit::TypeVoid(state), main, spv::FunctionControlMaskNone, Emit::TypeFunction(state));
+	Emit::EmitLabel(state, builder.AllocateId());
+	Emit::StoreMirrorMetadata(state);
+	const auto store = [&](uint32_t index, uint32_t value) {
+		const auto pointer = builder.AllocateId();
+		builder.AddFunction(spv::OpAccessChain, Emit::TypeStorageBufferElementPointer(state), pointer,
+		                    state.fault_buffer_variable, Emit::ConstantU32(state, 0), Emit::ConstantU32(state, index));
+		builder.AddFunction(spv::OpStore, pointer, Emit::Unary(state, spv::OpUConvert, u32, value));
+	};
+	uint32_t result = AddressProbeResultOffset / sizeof(uint32_t);
+	for (const auto& probe: probes) {
+		const auto address = Emit::EmitMirrorDeviceAddress(state, Emit::ConstantU64(state, probe.address),
+		    Emit::ConstantBool(state, probe.active), Emit::ConstantU32(state, probe.extent), probe.in_page);
+		store(result++, address);
+		store(result++, Emit::Binary(state, spv::OpShiftRightLogical, u64, address, Emit::ConstantU32(state, 32)));
+	}
+	builder.AddFunction(spv::OpReturn);
+	builder.AddFunction(spv::OpFunctionEnd);
+	return builder.Build();
+}
+
+const char* CheckSplitMirrorShaderAddress(GraphicContext& graphics, uint64_t address, uint64_t bytes) {
+	constexpr auto window = GuestMirror::WindowSize;
+	RenderContext renderer(graphics);
+	CommandProcessor producer(renderer, 0);
+	producer.Reset();
+	auto& scheduler = renderer.GetCommandScheduler();
+	scheduler.Begin(producer.GetCtx(), producer.GetUcfg(), producer.GetShCtx());
+	auto& buffers = renderer.GetBufferCache();
+	auto& mirror = *buffers.GetGuestMirror();
+	if (!renderer.MapMemory(address, bytes)) return "could not map the split address fixture";
+
+	const auto first_edge = address + window;
+	const auto split_edge = address + 2 * window;
+	const auto output = [&]() -> const char* {
+		const auto storage = [&](uint64_t guest) { return mirror.Storage(mirror.Offset(guest)); };
+		if (!storage(address).buffer || storage(address).buffer != storage(first_edge).buffer ||
+		    !storage(split_edge).buffer || storage(first_edge).buffer == storage(split_edge).buffer) {
+			return "the fixture does not map two adjacent slots in one buffer and a third slot in another";
+		}
+		const std::array<uint32_t, 2> inside_words {Pattern(1), Pattern(2)};
+		const std::array<uint32_t, 2> split_words {Pattern(3), Pattern(4)};
+		if (!Libs::LibKernel::Memory::TryWriteBacking(first_edge - 4, inside_words.data(), sizeof(inside_words)) ||
+		    !Libs::LibKernel::Memory::TryWriteBacking(split_edge - 4, split_words.data(), sizeof(split_words))) {
+			return "could not seed the split address fixture";
+		}
+		buffers.EnsureRangeContents(first_edge - 4, 8);
+		buffers.EnsureRangeContents(split_edge - 4, 8);
+		renderer.PrepareBda(false, false);
+		const std::array probes {MirrorAddressProbe {first_edge - 4, 8, false},
+		                         MirrorAddressProbe {split_edge - 4, 4, true},
+		                         MirrorAddressProbe {split_edge, 4, true},
+		                         MirrorAddressProbe {split_edge - 4, 8, false},
+		                         MirrorAddressProbe {split_edge, 4, true, false}};
+		const std::array expected {storage(first_edge - 4).address, storage(split_edge - 4).address,
+		                           storage(split_edge).address, uint64_t {0}, uint64_t {0}};
+		static_assert(AddressProbeResultOffset + sizeof(expected) <= BufferCache::RESIDENCY_OFFSET);
+		const auto shader = BuildMirrorAddressProbe(probes, SpirvProfile(graphics));
+		spvtools::SpirvTools validator(SPV_ENV_VULKAN_1_3);
+		validator.SetMessageConsumer([](spv_message_level_t, const char*, const spv_position_t& position, const char* text) {
+			std::fprintf(stderr, "%s: shader validation at %zu: %s\n", Name, position.index, text);
+		});
+		if (!validator.Validate(shader)) return "the address probe did not produce valid SPIR-V";
+		Buffer download(graphics, scheduler, MemoryUsage::Download, 0, vk::BufferUsageFlagBits::eTransferDst,
+		                sizeof(expected));
+		const auto device = graphics.device;
+		const vk::DescriptorSetLayoutBinding binding {0, vk::DescriptorType::eStorageBuffer, 1, vk::ShaderStageFlagBits::eCompute};
+		const vk::DescriptorSetLayoutCreateInfo set_info {.bindingCount = 1, .pBindings = &binding};
+		vk::DescriptorSetLayout set_layout;
+		RequireVulkanSuccess(device.createDescriptorSetLayout(&set_info, nullptr, &set_layout), "address probe set layout");
+		const vk::DescriptorPoolSize pool_size {vk::DescriptorType::eStorageBuffer, 1};
+		const vk::DescriptorPoolCreateInfo pool_info {.maxSets = 1, .poolSizeCount = 1, .pPoolSizes = &pool_size};
+		vk::DescriptorPool pool;
+		RequireVulkanSuccess(device.createDescriptorPool(&pool_info, nullptr, &pool), "address probe pool");
+		const vk::DescriptorSetAllocateInfo allocation {.descriptorPool = pool, .descriptorSetCount = 1, .pSetLayouts = &set_layout};
+		vk::DescriptorSet set;
+		RequireVulkanSuccess(device.allocateDescriptorSets(&allocation, &set), "address probe set");
+		const auto& fault = *buffers.GetFaultBuffer();
+		const vk::DescriptorBufferInfo buffer_info {fault.Handle(), 0, fault.Size()};
+		const vk::WriteDescriptorSet write {.dstSet = set, .dstBinding = 0, .descriptorCount = 1,
+		                                   .descriptorType = vk::DescriptorType::eStorageBuffer, .pBufferInfo = &buffer_info};
+		device.updateDescriptorSets(1, &write, 0, nullptr);
+		const vk::PipelineLayoutCreateInfo layout_info {.setLayoutCount = 1, .pSetLayouts = &set_layout};
+		vk::PipelineLayout layout;
+		RequireVulkanSuccess(device.createPipelineLayout(&layout_info, nullptr, &layout), "address probe pipeline layout");
+		const auto module = CompileSPV(shader, device);
+		const vk::PipelineShaderStageCreateInfo stage {.stage = vk::ShaderStageFlagBits::eCompute, .module = module, .pName = "main"};
+		const vk::ComputePipelineCreateInfo pipeline_info {.stage = stage, .layout = layout};
+		vk::Pipeline pipeline;
+		RequireVulkanSuccess(device.createComputePipelines(nullptr, 1, &pipeline_info, nullptr, &pipeline), "address probe pipeline");
+		device.destroyShaderModule(module);
+		auto& current = scheduler.Current();
+		current.EndRendering();
+		const auto command = current.Handle();
+		command.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline);
+		command.bindDescriptorSets(vk::PipelineBindPoint::eCompute, layout, 0, 1, &set, 0, nullptr);
+		command.dispatch(1, 1, 1);
+		download.CopyFrom(current, fault, AddressProbeResultOffset, 0, sizeof(expected));
+		Finish(scheduler);
+		download.Invalidate(0, sizeof(expected));
+		std::array<uint64_t, expected.size()> resolved {};
+		std::memcpy(resolved.data(), download.Mapped().data(), sizeof(resolved));
+		device.destroyPipeline(pipeline);
+		device.destroyPipelineLayout(layout);
+		device.destroyDescriptorPool(pool);
+		device.destroyDescriptorSetLayout(set_layout);
+		if (resolved != expected) return "shader lookup returned an incorrect address or allowed a cross-buffer pointer";
+		AddressReader reader(graphics, scheduler, sizeof(inside_words));
+		reader.Record(scheduler, resolved[0], sizeof(inside_words));
+		Finish(scheduler);
+		if (!std::ranges::equal(reader.Words(sizeof(inside_words)), inside_words)) {
+			return "shader lookup lost bytes across two slots of one buffer";
+		}
+		for (size_t side = 0; side < split_words.size(); ++side) {
+			reader.Record(scheduler, resolved[side + 1], sizeof(uint32_t));
+			Finish(scheduler);
+			if (reader.Words(sizeof(uint32_t)).front() != split_words[side]) {
+				return "shader lookup selected the wrong backing buffer";
+			}
+		}
+		return nullptr;
+	}();
+	renderer.UnmapMemory(address, bytes);
+	Finish(scheduler);
+	return output;
 }
 
 bool Bound(GuestMirror& mirror, uint64_t vaddr, uint64_t size) {
@@ -3073,6 +3248,42 @@ extern "C" int RunKytyHeapBudgetTest() {
 		return 77;
 	}
 	std::printf("%s: heap budget ok\n", Name);
+	return 0;
+}
+
+extern "C" int RunKytySplitMirrorAddressTest() {
+	Common::InitializeThreads();
+	Config::Initialize();
+	Config::Load(Config::ConfigOptions {});
+	KytyShimTests::TestVulkanDevice gpu;
+#ifdef __linux__
+	gpu.host_pointer_import = false;
+#endif
+	if (const auto* unavailable = gpu.Initialize(false, true)) {
+		std::printf("%s: skipped, %s\n", Name, unavailable);
+		return 77;
+	}
+	auto& graphics = gpu.graphics;
+	if (!graphics.CreateAllocator()) {
+		std::fprintf(stderr, "%s: FAILED: could not create the allocator\n", Name);
+		return 1;
+	}
+	constexpr auto address = 960 * GuestMirror::GiB;
+	constexpr auto bytes = 3 * GuestMirror::WindowSize;
+	graphics.mirror_size = bytes;
+	graphics.mirror_storage_limit = 2 * GuestMirror::WindowSize;
+	void* guest = reinterpret_cast<void*>(address);
+	if (sceKernelMapFlexibleMemory(&guest, bytes, CpuReadWrite, 0x90) != 0 || reinterpret_cast<uint64_t>(guest) != address) {
+		std::fprintf(stderr, "%s: FAILED: could not map the split address fixture\n", Name);
+		return 1;
+	}
+	const auto* failure = CheckSplitMirrorShaderAddress(graphics, address, bytes);
+	if (sceKernelMunmap(address, bytes) != 0 && failure == nullptr) failure = "could not unmap the split address fixture";
+	if (failure != nullptr) {
+		std::fprintf(stderr, "%s: FAILED: %s\n", Name, failure);
+		return 1;
+	}
+	std::printf("%s: split shader addresses ok\n", Name);
 	return 0;
 }
 

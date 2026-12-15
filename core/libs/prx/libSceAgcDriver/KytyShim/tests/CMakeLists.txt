@@ -502,6 +502,10 @@ if(NOT ANYPS5_KYTY_DLL AND (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
     set_tests_properties(kyty_shim_mirror_windows PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77
             ENVIRONMENT "KYTY_GPU_PIPELINE=0"
             PASS_REGULAR_EXPRESSION "kyty_shim_mirror_windows: ok" FAIL_REGULAR_EXPRESSION "FAILED")
+    add_test(NAME kyty_shim_mirror_windows_split_address COMMAND kyty_shim_mirror_windows_tests split-address)
+    set_tests_properties(kyty_shim_mirror_windows_split_address PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77
+            ENVIRONMENT "KYTY_GPU_PIPELINE=0"
+            PASS_REGULAR_EXPRESSION "kyty_shim_mirror_windows: split shader addresses ok" FAIL_REGULAR_EXPRESSION "FAILED")
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         add_test(NAME kyty_shim_guest_host_dma_buf_sparse COMMAND kyty_shim_mirror_windows_tests sparse-import)
         set_tests_properties(kyty_shim_guest_host_dma_buf_sparse PROPERTIES TIMEOUT 30 SKIP_RETURN_CODE 77
