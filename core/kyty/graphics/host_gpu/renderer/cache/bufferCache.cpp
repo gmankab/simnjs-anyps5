@@ -3713,7 +3713,7 @@ void BufferCache::RecordMirrorCopies(CommandBuffer& command) {
 }
 
 void BufferCache::RecordProactiveFeedback() {
-	if (m_pending_proactive_pages.empty() || m_resources == nullptr || m_storage == nullptr ||
+	if (m_pending_proactive_pages.empty() || m_resources == nullptr || m_storage.empty() ||
 	    m_guest_mirror == nullptr) {
 		m_pending_proactive_pages.clear();
 		return;
